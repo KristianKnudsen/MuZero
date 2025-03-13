@@ -1,2 +1,0 @@
-# MuZero
-Mu Zero
