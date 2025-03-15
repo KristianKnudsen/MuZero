@@ -29,7 +29,6 @@ class Mnode:
     
     @staticmethod
     def add_child(node, child_state, action):
-
         node = node.copy()
         child = Mnode(child_state, node, action)
         node.children[action] = child
