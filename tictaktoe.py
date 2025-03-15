@@ -8,7 +8,9 @@ class tictaktoe:
 
     def get_legal_moves(state):
         board = state[1]
-        legal_moves = np.argwhere(board == 0)
+        legal_moves_array = np.argwhere(board == 0)
+        # Convert each numpy array to a tuple
+        legal_moves = [tuple(move) for move in legal_moves_array]
         return legal_moves
     
     def make_move(state, action):
