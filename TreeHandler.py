@@ -34,16 +34,29 @@ def create_tree(max_nodes=1000, num_actions=9):
         num_actions = num_actions
     )
 
+def update_node_value(tree, node_idx, reward):
+    old_visits = tree.node_visits[node_idx]
+    new_visits = old_visits + 1
+    old_value = tree.node_values[node_idx]
+    
+    # Incremental average: Q_new = Q_old + (reward - Q_old) / N_new
+    value_update = (reward - old_value) / new_visits
+    new_value = old_value + value_update
+    
+    return tree._replace(
+        node_values=update(tree.node_values, new_value, node_idx),
+        node_visits=update(tree.node_visits, new_visits, node_idx)
+    )
+
 def has_children(tree, node_idx):
     return jnp.any(tree.children_idx[node_idx] > 0)
 
 def init_root(tree: TreeData, valid_actions=None):
-
     # Sometimes we dont check for valid actions.
     if valid_actions is None:
         valid_actions = jnp.ones(tree.num_actions, dtype=jnp.bool_)
 
-    return tree.replace(
+    return tree._replace(
         parent_idx=update(tree.parent_idx, NO_PARENT, ROOT_INDEX),
         valid_actions_mask=update(tree.valid_actions_mask, valid_actions, ROOT_INDEX)
     )
@@ -59,8 +72,8 @@ def get_best_child(tree, node_idx, c_puct=1.0, fn=None):
     else:
         n_parent = tree.node_visits[node_idx]
         n_children = jnp.where(valid_children, tree.node_visits[children], 1)
-        q_children = jnp.where(valid_children, tree.node_values[children], 0.0) / jnp.maximum(n_children, 1)
-        
+        q_children = jnp.where(valid_children, tree.node_values[children], 0.0)  
+
         explore = c_puct * jnp.sqrt(jnp.log(jnp.maximum(n_parent, 1) + 1e-8) / (n_children + 1e-8))
             
         scores = q_children + explore
