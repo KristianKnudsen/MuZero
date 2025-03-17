@@ -28,11 +28,14 @@ def create_tree(max_nodes=1000, num_actions=9):
         parent_idx = jnp.zeros((max_nodes), dtype=jnp.int32),
         action_from_parent = jnp.zeros((max_nodes), dtype=jnp.int32),
         valid_actions_mask=jnp.ones((max_nodes, num_actions), dtype=jnp.bool_),
-        children_idx = jnp.zeros((max_nodes), dtype=jnp.int32),
+        children_idx = jnp.zeros((max_nodes, num_actions), dtype=jnp.int32),
         next_node_index = jnp.array(1, dtype=jnp.int32),
         max_nodes = max_nodes,
         num_actions = num_actions
     )
+
+def has_children(tree, node_idx):
+    return jnp.any(tree.children_idx[node_idx] > 0)
 
 def init_root(tree: TreeData, valid_actions=None):
 
@@ -41,9 +44,31 @@ def init_root(tree: TreeData, valid_actions=None):
         valid_actions = jnp.ones(tree.num_actions, dtype=jnp.bool_)
 
     return tree.replace(
-        parents=update(tree.parents, NO_PARENT, ROOT_INDEX),
+        parent_idx=update(tree.parent_idx, NO_PARENT, ROOT_INDEX),
         valid_actions_mask=update(tree.valid_actions_mask, valid_actions, ROOT_INDEX)
     )
+
+def get_best_child(tree, node_idx, c_puct=1.0, fn=None):
+    """Select best child using UCB (MuZero-compatible)"""
+    children = tree.children_idx[node_idx]
+    valid_children = (children > 0) & tree.valid_actions_mask[node_idx]
+    
+    # Future support for custom eval functions
+    if fn is not None:
+        scores = fn(tree, node_idx, children, valid_children)
+    else:
+        n_parent = tree.node_visits[node_idx]
+        n_children = jnp.where(valid_children, tree.node_visits[children], 1)
+        q_children = jnp.where(valid_children, tree.node_values[children], 0.0) / jnp.maximum(n_children, 1)
+        
+        explore = c_puct * jnp.sqrt(jnp.log(jnp.maximum(n_parent, 1) + 1e-8) / (n_children + 1e-8))
+            
+        scores = q_children + explore
+    
+    scores = jnp.where(valid_children, scores, -jnp.inf)
+    best_action = jnp.argmax(scores)
+    
+    return best_action, children[best_action]
 
 def add_node(tree, parent_idx, action, node_value=0.0, valid_actions=None):
     if valid_actions is None:
@@ -51,9 +76,9 @@ def add_node(tree, parent_idx, action, node_value=0.0, valid_actions=None):
 
     new_node_idx = tree.next_node_index
 
-    updated_tree: TreeData = tree.replace(
+    updated_tree: TreeData = tree._replace(
         node_values=update(tree.node_values, node_value, new_node_idx),
-        parents=update(tree.parents, parent_idx, new_node_idx),
+        parent_idx=update(tree.parent_idx, parent_idx, new_node_idx),
         action_from_parent=update(tree.action_from_parent, action, new_node_idx),
         children_idx=update(tree.children_idx, new_node_idx, parent_idx, action),
         valid_actions_mask=update(tree.valid_actions_mask, valid_actions, new_node_idx),
