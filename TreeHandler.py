@@ -27,7 +27,7 @@ def create_tree(max_nodes=1000, num_actions=9):
         node_visits = jnp.zeros((max_nodes), dtype=jnp.int32),
         parent_idx = jnp.zeros((max_nodes), dtype=jnp.int32),
         action_from_parent = jnp.zeros((max_nodes), dtype=jnp.int32),
-        valid_actions_mask=jnp.ones((max_nodes, num_actions), dtype=jnp.bool_),
+        valid_actions_mask=jnp.ones((max_nodes, num_actions), dtype=jnp.int32),
         children_idx = jnp.zeros((max_nodes, num_actions), dtype=jnp.int32),
         next_node_index = jnp.array(1, dtype=jnp.int32),
         max_nodes = max_nodes,
@@ -54,14 +54,55 @@ def has_children(tree, node_idx):
 def init_root(tree: TreeData, valid_actions=None):
     # Sometimes we dont check for valid actions.
     if valid_actions is None:
-        valid_actions = jnp.ones(tree.num_actions, dtype=jnp.bool_)
+        valid_actions = jnp.ones(tree.num_actions, dtype=jnp.int32)
 
     return tree._replace(
         parent_idx=update(tree.parent_idx, NO_PARENT, ROOT_INDEX),
         valid_actions_mask=update(tree.valid_actions_mask, valid_actions, ROOT_INDEX)
     )
 
-def get_best_child(tree, node_idx, c_puct=1.0, fn=None):
+@jax.jit
+def get_best_child(tree, node_idx, current_player, c_puct=1.4):
+    """
+    Select best child using UCB with correct player perspective in a JIT-compatible way
+    
+    Args:
+        tree: The MCTS tree
+        node_idx: Current node index
+        current_player: Current player (1 or -1)
+        c_puct: Exploration constant
+    
+    Returns:
+        best_action, best_child_idx
+    """
+    children = tree.children_idx[node_idx]
+    valid_children = (children > 0) & tree.valid_actions_mask[node_idx]
+    
+    # Get data for valid children only
+    masked_children = jnp.where(valid_children, children, 0)
+    n_parent = tree.node_visits[node_idx]
+    n_children = jnp.where(valid_children, tree.node_visits[masked_children], jnp.ones_like(children))
+    q_children = jnp.where(valid_children, tree.node_values[masked_children], jnp.zeros_like(children, dtype=jnp.float32))
+    
+    # Calculate exploration bonus term u(s,a)
+    u_sa = c_puct * jnp.sqrt(jnp.log(jnp.maximum(n_parent, 1) + 1e-8) / (n_children + 1e-8))
+    
+    # Apply the correct formula based on current player without using if/else
+    # Player 1 (current_player=1): q_children + u_sa
+    # Player 2 (current_player=-1): -q_children + u_sa
+    # We can use: current_player * q_children + u_sa
+    scores = current_player * q_children + u_sa
+    
+    # Mask invalid moves
+    scores = jnp.where(valid_children, scores, -jnp.inf)
+    
+    # Get best action and child
+    best_action = jnp.argmax(scores)
+    best_child = children[best_action]
+    
+    return best_action, best_child
+
+def get_best_child_old(tree, node_idx, c_puct=1.4, fn=None):
     """Select best child using UCB (MuZero-compatible)"""
     children = tree.children_idx[node_idx]
     valid_children = (children > 0) & tree.valid_actions_mask[node_idx]
@@ -85,7 +126,7 @@ def get_best_child(tree, node_idx, c_puct=1.0, fn=None):
 
 def add_node(tree, parent_idx, action, node_value=0.0, valid_actions=None):
     if valid_actions is None:
-        valid_actions = jnp.ones(tree.num_actions, dtype=jnp.bool_)
+        valid_actions = jnp.ones(tree.num_actions, dtype=jnp.int32)
 
     new_node_idx = tree.next_node_index
 

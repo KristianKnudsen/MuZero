@@ -104,3 +104,24 @@ class TicTacToe:
                   jnp.where(is_draw, 0, 0)))
         
         return is_terminal, reward
+    
+
+    @staticmethod
+    def print_board(state):
+        """Print the board in a human-readable format."""
+        _, board = state
+        board_np = jnp.asarray(board)
+        
+        print("  0 1 2")
+        print(" -------")
+        for i in range(3):
+            row = []
+            for j in range(3):
+                if board_np[i, j] == 1:
+                    row.append("X")
+                elif board_np[i, j] == -1:
+                    row.append("O")
+                else:
+                    row.append(" ")
+            print(f"{i}| {row[0]} {row[1]} {row[2]} |")
+        print(" -------")
