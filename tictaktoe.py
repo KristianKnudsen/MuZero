@@ -40,7 +40,10 @@ class TicTacToe:
     @staticmethod
     def action_mask_to_indices(action_mask: jnp.ndarray) -> jnp.ndarray:
         """Convert an action mask to array of valid action indices. JIT-compatible."""
-        return jnp.where(action_mask == 1)[0]
+        all_indices = jnp.arange(9)
+        # Only select the ones where the mask is 1
+        # This avoids the nonzero operation completely
+        return all_indices[action_mask == 1]
     
     @staticmethod
     @jax.jit
