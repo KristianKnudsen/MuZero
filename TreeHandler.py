@@ -85,7 +85,8 @@ def get_best_child(tree, node_idx, current_player, c_puct=1.4):
     q_children = jnp.where(valid_children, tree.node_values[masked_children], jnp.zeros_like(children, dtype=jnp.float32))
     
     # Calculate exploration bonus term u(s,a)
-    u_sa = c_puct * jnp.sqrt(jnp.log(jnp.maximum(n_parent, 1) + 1e-8) / (n_children + 1e-8))
+    # parent visit has not yet updated.
+    u_sa = c_puct * jnp.sqrt(jnp.log(n_parent+1) / (n_children + 1))
     
     # Apply the correct formula based on current player without using if/else
     # Player 1 (current_player=1): q_children + u_sa
@@ -102,40 +103,18 @@ def get_best_child(tree, node_idx, current_player, c_puct=1.4):
     
     return best_action, best_child
 
-def get_best_child_old(tree, node_idx, c_puct=1.4, fn=None):
-    """Select best child using UCB (MuZero-compatible)"""
-    children = tree.children_idx[node_idx]
-    valid_children = (children > 0) & tree.valid_actions_mask[node_idx]
-    
-    # Future support for custom eval functions
-    if fn is not None:
-        scores = fn(tree, node_idx, children, valid_children)
-    else:
-        n_parent = tree.node_visits[node_idx]
-        n_children = jnp.where(valid_children, tree.node_visits[children], 1)
-        q_children = jnp.where(valid_children, tree.node_values[children], 0.0)  
-
-        explore = c_puct * jnp.sqrt(jnp.log(jnp.maximum(n_parent, 1) + 1e-8) / (n_children + 1e-8))
-            
-        scores = q_children + explore
-    
-    scores = jnp.where(valid_children, scores, -jnp.inf)
-    best_action = jnp.argmax(scores)
-    
-    return best_action, children[best_action]
-
 def add_node(tree, parent_idx, action, node_value=0.0, valid_actions=None):
-    if valid_actions is None:
-        valid_actions = jnp.ones(tree.num_actions, dtype=jnp.int32)
-
+    # If valid_actions is None at Python execution time (before tracing),
+    # set a default value
+    actual_valid_actions = valid_actions if valid_actions is not None else jnp.ones(tree.num_actions, dtype=jnp.int32)
+    
     new_node_idx = tree.next_node_index
-
-    updated_tree: TreeData = tree._replace(
+    updated_tree = tree._replace(
         node_values=update(tree.node_values, node_value, new_node_idx),
         parent_idx=update(tree.parent_idx, parent_idx, new_node_idx),
         action_from_parent=update(tree.action_from_parent, action, new_node_idx),
         children_idx=update(tree.children_idx, new_node_idx, parent_idx, action),
-        valid_actions_mask=update(tree.valid_actions_mask, valid_actions, new_node_idx),
+        valid_actions_mask=update(tree.valid_actions_mask, actual_valid_actions, new_node_idx),
         next_node_index=tree.next_node_index + 1
     )
     
