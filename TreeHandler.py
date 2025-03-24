@@ -7,34 +7,45 @@ NO_PARENT = -1
 UNVISITED = -1
 
 class TreeData(NamedTuple):
-    node_values: jnp.ndarray
-    node_visits: jnp.ndarray
-    parent_idx: jnp.ndarray
-    action_from_parent: jnp.ndarray
-    valid_actions_mask: jnp.ndarray
-    children_idx: jnp.ndarray
-    next_node_index: jnp.ndarray
-    max_nodes: int
-    num_actions: int
+    node_visits: jnp.ndarray                # [max_nodes] - Visit count per node
+    parent_idx: jnp.ndarray                 # [max_nodes] - Index of parent node
+    root_valid_actions: jnp.ndarray         # [num_actions] - Valid actions at root
+    action_from_parent: jnp.ndarray         # [max_nodes] - Action that led to this node from parent
+    children_idx: jnp.ndarray               # [max_nodes, num_actions] - Child node index for each action
+    children_prior: jnp.ndarray             # [max_nodes, num_actions] - Prior P(s, a) from prediction network
+    children_q_values: jnp.ndarray          # [max_nodes, num_actions] - Average value per (node, action)
+    children_rewards: jnp.ndarray           # [max_nodes, num_actions] - Average reward per (node, action)
+    children_visits: jnp.ndarray            # [max_nodes, num_actions] - Visit count per (node, action)
+    hidden_states: jnp.ndarray              # [max_nodes, hidden_size] - Hidden state per node
+    next_node_index: jnp.ndarray            # Next available node index
+    max_nodes: int                          # Max number of nodes in the tree
+    num_actions: int                        # Number of discrete actions
 
 # For vmap batch processing later
-def update(x, vals, *indices):
-    return x.at[indices].set(vals)
+def update(key, vals, *indices):
+    return key.at[indices].set(vals)
 
-def create_tree(max_nodes=1000, num_actions=9):
+# Patched
+def create_tree(hidden_size, max_nodes, num_actions):
     return TreeData(
-        node_values = jnp.zeros((max_nodes), dtype=jnp.float32),
-        node_visits = jnp.zeros((max_nodes), dtype=jnp.int32),
-        parent_idx = jnp.zeros((max_nodes), dtype=jnp.int32),
-        action_from_parent = jnp.zeros((max_nodes), dtype=jnp.int32),
-        valid_actions_mask=jnp.ones((max_nodes, num_actions), dtype=jnp.int32),
-        children_idx = jnp.zeros((max_nodes, num_actions), dtype=jnp.int32),
+        node_visits=jnp.zeros(max_nodes, dtype=jnp.int32),
+        parent_idx=jnp.full(max_nodes, NO_PARENT, dtype=jnp.int32),
+        root_valid_actions=jnp.ones(num_actions, dtype=jnp.int32),
+        action_from_parent=jnp.zeros(max_nodes, dtype=jnp.int32),
+        children_idx=jnp.full((max_nodes, num_actions), fill_value=UNVISITED, dtype=jnp.int32),
+        children_prior=jnp.zeros((max_nodes, num_actions), dtype=jnp.float32),
+        children_q_values=jnp.zeros((max_nodes, num_actions), dtype=jnp.float32),
+        children_rewards=jnp.zeros((max_nodes, num_actions), dtype=jnp.float32),
+        children_visits=jnp.zeros((max_nodes, num_actions), dtype=jnp.int32),
+        hidden_states=jnp.zeros((max_nodes, hidden_size), dtype=jnp.float32),
         next_node_index = jnp.array(1, dtype=jnp.int32),
-        max_nodes = max_nodes,
-        num_actions = num_actions
+        max_nodes=max_nodes,
+        num_actions=num_actions
     )
 
+# Outdated
 def update_node_value(tree, node_idx, reward):
+
     old_visits = tree.node_visits[node_idx]
     new_visits = old_visits + 1
     old_value = tree.node_values[node_idx]
@@ -48,21 +59,54 @@ def update_node_value(tree, node_idx, reward):
         node_visits=update(tree.node_visits, new_visits, node_idx)
     )
 
+def backpropagate(tree, node_idx, value, discount):
+    current_idx = node_idx
+    current_value = value
+
+    while current_idx != ROOT_INDEX:
+        parent_idx = tree.parent_idx[current_idx]
+        action = tree.action_from_parent[current_idx]
+        reward = tree.children_rewards[parent_idx, action]
+        sa_visits = tree.children_visits[parent_idx, action]
+        s_visits = tree.node_visits[parent_idx]
+        q_old = tree.children_q_values[parent_idx, action]
+
+        sa_visits = sa_visits + 1
+        s_visits = s_visits + 1
+
+        current_value = reward + discount * current_value
+        q_new = q_old + (current_value - q_old) / (sa_visits + 1)
+
+        tree = tree._replace(
+            children_q_values=update(tree.children_q_values, q_new, parent_idx, action),
+            children_visits=update(tree.children_visits, sa_visits, parent_idx, action),
+            node_visits=update(tree.node_visits, s_visits, parent_idx)
+        )
+
+        current_idx = parent_idx
+
+    return tree
+
+# Patched
 def has_children(tree, node_idx):
-    return jnp.any(tree.children_idx[node_idx] > 0)
+    return jnp.any(tree.children_idx[node_idx] != UNVISITED)
 
-def init_root(tree: TreeData, valid_actions=None):
-    # Sometimes we dont check for valid actions.
-    if valid_actions is None:
-        valid_actions = jnp.ones(tree.num_actions, dtype=jnp.int32)
-
+# Patched
+@jax.jit
+def init_root(tree: TreeData, root_valid_actions):
     return tree._replace(
         parent_idx=update(tree.parent_idx, NO_PARENT, ROOT_INDEX),
-        valid_actions_mask=update(tree.valid_actions_mask, valid_actions, ROOT_INDEX)
+        valid_actions_mask=update(tree.root_valid_actions, root_valid_actions, ROOT_INDEX)
     )
 
+
+def ucb_get_child(tree, node_idx, to_max=True, c_puct=1.4):
+    
+
+
+# Outdated
 @jax.jit
-def get_best_child(tree, node_idx, current_player, c_puct=1.4):
+def get_best_child_old(tree, node_idx, current_player, c_puct=1.4):
     """
     Select best child using UCB with correct player perspective in a JIT-compatible way
     
@@ -86,7 +130,7 @@ def get_best_child(tree, node_idx, current_player, c_puct=1.4):
     
     # Calculate exploration bonus term u(s,a)
     # parent visit has not yet updated.
-    u_sa = c_puct * jnp.sqrt(jnp.log(n_parent+1) / (n_children + 1))
+    u_sa = c_puct * jnp.sqrt(jnp.log(n_parent) / (n_children + 1))
     
     # Apply the correct formula based on current player without using if/else
     # Player 1 (current_player=1): q_children + u_sa
@@ -103,18 +147,24 @@ def get_best_child(tree, node_idx, current_player, c_puct=1.4):
     
     return best_action, best_child
 
-def add_node(tree, parent_idx, action, node_value=0.0, valid_actions=None):
-    # If valid_actions is None at Python execution time (before tracing),
-    # set a default value
-    actual_valid_actions = valid_actions if valid_actions is not None else jnp.ones(tree.num_actions, dtype=jnp.int32)
-    
+# Patched
+@jax.jit
+def add_node(tree, 
+            parent_idx, 
+            action_from_parent,
+            action_reward, 
+            child_hidden_state,
+            child_prior):
+
     new_node_idx = tree.next_node_index
+
     updated_tree = tree._replace(
-        node_values=update(tree.node_values, node_value, new_node_idx),
         parent_idx=update(tree.parent_idx, parent_idx, new_node_idx),
-        action_from_parent=update(tree.action_from_parent, action, new_node_idx),
-        children_idx=update(tree.children_idx, new_node_idx, parent_idx, action),
-        valid_actions_mask=update(tree.valid_actions_mask, actual_valid_actions, new_node_idx),
+        action_from_parent=update(tree.action_from_parent, action_from_parent, new_node_idx),
+        children_idx=update(tree.children_idx, new_node_idx, parent_idx, action_from_parent),
+        children_prior=update(tree.children_prior, child_prior, new_node_idx),
+        children_rewards=update(tree.children_rewards, action_reward, parent_idx, action_from_parent),
+        hidden_states=update(tree.hidden_states, child_hidden_state, new_node_idx),
         next_node_index=tree.next_node_index + 1
     )
     
