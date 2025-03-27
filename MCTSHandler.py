@@ -98,11 +98,11 @@ def backpropagate(tree, node_idx, reward):
     final_tree, _ = jax.lax.while_loop(cond_fn, body_fn, init_carry)
     return final_tree
 
-def mcts_search(state, max_nodes=100, max_steps=1000, num_rollouts=1000):
+def mcts_search(state, nnp, state_size=10, max_nodes=100, max_steps=1000, num_rollouts=1000):
     # Initialize the tree
-    tree = th.create_tree(max_nodes=max_nodes, num_actions=9)
+    tree = th.create_tree(max_nodes=max_nodes, hidden_size=state_size, num_actions=9)
     valid_actions = t.get_action_mask(state)
-    tree = th.init_root(tree, valid_actions=valid_actions)
+    tree = th.init_root(tree, root_valid_actions=valid_actions, state=state)
    
     # Define a single step function for fori_loop
     def rollout_step(i, tree):

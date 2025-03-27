@@ -25,13 +25,12 @@ class TreeData(NamedTuple):
 def update(key, vals, *indices):
     return key.at[indices].set(vals)
 
-# Patched
 def create_tree(hidden_size, max_nodes, num_actions):
     return TreeData(
         node_visits=jnp.zeros(max_nodes, dtype=jnp.int32),
         parent_idx=jnp.full(max_nodes, NO_PARENT, dtype=jnp.int32),
         root_valid_actions=jnp.ones(num_actions, dtype=jnp.int32),
-        action_from_parent=jnp.zeros(max_nodes, dtype=jnp.int32),
+        action_from_parent=jnp.full(max_nodes,fill_value=UNVISITED, dtype=jnp.int32),
         children_idx=jnp.full((max_nodes, num_actions), fill_value=UNVISITED, dtype=jnp.int32),
         children_prior=jnp.zeros((max_nodes, num_actions), dtype=jnp.float32),
         children_q_values=jnp.zeros((max_nodes, num_actions), dtype=jnp.float32),
@@ -41,22 +40,6 @@ def create_tree(hidden_size, max_nodes, num_actions):
         next_node_index = jnp.array(1, dtype=jnp.int32),
         max_nodes=max_nodes,
         num_actions=num_actions
-    )
-
-# Outdated
-def update_node_value(tree, node_idx, reward):
-
-    old_visits = tree.node_visits[node_idx]
-    new_visits = old_visits + 1
-    old_value = tree.node_values[node_idx]
-    
-    # Incremental average: Q_new = Q_old + (reward - Q_old) / N_new
-    value_update = (reward - old_value) / new_visits
-    new_value = old_value + value_update
-    
-    return tree._replace(
-        node_values=update(tree.node_values, new_value, node_idx),
-        node_visits=update(tree.node_visits, new_visits, node_idx)
     )
 
 def backpropagate(tree, node_idx, value, discount):
@@ -74,8 +57,8 @@ def backpropagate(tree, node_idx, value, discount):
         sa_visits = sa_visits + 1
         s_visits = s_visits + 1
 
-        current_value = reward + discount * current_value
-        q_new = q_old + (current_value - q_old) / (sa_visits + 1)
+        current_value = reward + discount * (-current_value)
+        q_new = q_old + (current_value - q_old) / sa_visits
 
         tree = tree._replace(
             children_q_values=update(tree.children_q_values, q_new, parent_idx, action),
@@ -87,67 +70,36 @@ def backpropagate(tree, node_idx, value, discount):
 
     return tree
 
-# Patched
 def has_children(tree, node_idx):
     return jnp.any(tree.children_idx[node_idx] != UNVISITED)
 
-# Patched
 @jax.jit
-def init_root(tree: TreeData, root_valid_actions):
+def init_root(tree: TreeData, root_valid_actions, hidden_state, policy):
     return tree._replace(
         parent_idx=update(tree.parent_idx, NO_PARENT, ROOT_INDEX),
-        valid_actions_mask=update(tree.root_valid_actions, root_valid_actions, ROOT_INDEX)
+        root_valid_actions=root_valid_actions,
+        hidden_states=update(tree.hidden_states, hidden_state, ROOT_INDEX),
+        children_prior=update(tree.children_prior, policy, ROOT_INDEX)
     )
 
 
-def ucb_get_child(tree, node_idx, to_max=True, c_puct=1.4):
-    
+def ucb_get_child(tree: TreeData, node_idx, c1=1.25, c2=19652):
+    total_visits = jnp.sum(tree.children_visits[node_idx])
 
+    # Mean action values, policy priors, and action-specific visits
+    q_values = tree.children_q_values[node_idx]
+    p_values = tree.children_prior[node_idx]
+    sa_visits = tree.children_visits[node_idx]
 
-# Outdated
-@jax.jit
-def get_best_child_old(tree, node_idx, current_player, c_puct=1.4):
-    """
-    Select best child using UCB with correct player perspective in a JIT-compatible way
-    
-    Args:
-        tree: The MCTS tree
-        node_idx: Current node index
-        current_player: Current player (1 or -1)
-        c_puct: Exploration constant
-    
-    Returns:
-        best_action, best_child_idx
-    """
-    children = tree.children_idx[node_idx]
-    valid_children = (children > 0) & tree.valid_actions_mask[node_idx]
-    
-    # Get data for valid children only
-    masked_children = jnp.where(valid_children, children, 0)
-    n_parent = tree.node_visits[node_idx]
-    n_children = jnp.where(valid_children, tree.node_visits[masked_children], jnp.ones_like(children))
-    q_children = jnp.where(valid_children, tree.node_values[masked_children], jnp.zeros_like(children, dtype=jnp.float32))
-    
-    # Calculate exploration bonus term u(s,a)
-    # parent visit has not yet updated.
-    u_sa = c_puct * jnp.sqrt(jnp.log(n_parent) / (n_children + 1))
-    
-    # Apply the correct formula based on current player without using if/else
-    # Player 1 (current_player=1): q_children + u_sa
-    # Player 2 (current_player=-1): -q_children + u_sa
-    # We can use: current_player * q_children + u_sa
-    scores = current_player * q_children + u_sa
-    
-    # Mask invalid moves
-    scores = jnp.where(valid_children, scores, -jnp.inf)
-    
-    # Get best action and child
-    best_action = jnp.argmax(scores)
-    best_child = children[best_action]
-    
-    return best_action, best_child
+    # Compute the exploration factor
+    #   sqrt(total_visits) / (1 + sa_visits) * ( c1 + log((total_visits + c2 + 1) / c2) )
+    exploration_term = p_values * (
+        jnp.sqrt(total_visits + 1e-8) / (1.0 + sa_visits)
+        * (c1 + jnp.log((total_visits + c2 + 1.0) / c2 + 1e-8))
+    )
 
-# Patched
+    return jnp.argmax(q_values + exploration_term)
+
 @jax.jit
 def add_node(tree, 
             parent_idx, 
@@ -170,3 +122,52 @@ def add_node(tree,
     
     return updated_tree, new_node_idx
 
+import jax
+import jax.numpy as jnp
+
+@jax.jit
+def single_rollout(tree: TreeData, max_depth=10, c1=1.25, c2=19652):
+    """
+    Performs a single MCTS rollout by repeatedly calling ucb_get_child(...)
+    and descending the tree until:
+      (1) An unexpanded edge is found, or
+      (2) The search depth exceeds max_depth.
+    
+    Returns a tuple:
+      (leaf_node_idx, action, new_expansion)
+    where:
+      - `leaf_node_idx` is the index of the current node (at which an unexpanded edge was found
+         or the depth limit was reached).
+      - `action` is the action chosen at that node (if an unexpanded edge is found, this is the
+         action that leads to the unexpanded node; if the depth limit is reached, this is the last
+         selected action).
+      - `new_expansion` is a boolean flag indicating whether the returned leaf has an unexpanded edge
+         (True) or if it was reached solely due to the depth limit (False).
+    """
+    def cond_fn(carry):
+        node_idx, depth, new_expansion, action = carry
+        # Continue if we haven't found an unexpanded edge and haven't hit max_depth.
+        return jnp.logical_and(~new_expansion, depth < max_depth)
+
+    def body_fn(carry):
+        node_idx, depth, new_expansion, action = carry
+        # Use the existing UCB selection to choose an action at this node.
+        action_chosen = ucb_get_child(tree, node_idx, c1, c2)
+        child_idx = tree.children_idx[node_idx, action_chosen]
+        is_unexpanded = (child_idx == UNVISITED)
+        # If we find an unexpanded edge, mark it.
+        new_expansion = new_expansion | is_unexpanded
+        # If unexpanded, we stay at the current node; else, we descend.
+        node_idx = jnp.where(is_unexpanded, node_idx, child_idx)
+        # Pass along the chosen action (which is valid either way)
+        action = action_chosen
+        depth = depth + 1
+        return node_idx, depth, new_expansion, action
+
+    # Initialize: start at root node 0, depth 0, not found new expansion, dummy action.
+    init = (jnp.int32(0), jnp.int32(0), False, jnp.int32(UNVISITED))
+    leaf_node_idx, depth_final, new_expansion, action_final = jax.lax.while_loop(
+        cond_fn, body_fn, init
+    )
+
+    return leaf_node_idx, action_final, new_expansion

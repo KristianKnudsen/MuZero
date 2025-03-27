@@ -1,129 +1,137 @@
 import jax
 import jax.numpy as jnp
-from typing import Tuple, List, Any
+
 
 @staticmethod
-def generate_state():
-    """Create an initial game state with player 1's turn and an empty board."""
-    turn = 1
-    board = jnp.zeros((3, 3), dtype=jnp.int32)
-    return [turn, board]
+@jax.jit
+def generate_state() -> jnp.ndarray:
+    """
+    Create an initial game state as a 1D array of shape (10,):
+        state[0]   = current turn (+1 or -1)
+        state[1:]  = flattened board (9 cells)
+    """
+    turn = jnp.array([1], dtype=jnp.int32)              # +1 => player 1
+    board = jnp.zeros((9,), dtype=jnp.int32)            # empty board
+    return jnp.concatenate([turn, board])               # shape (10,)
 
 @staticmethod
-def get_legal_moves(state) -> List[Tuple[int, int]]:
-    """Get legal moves as list of tuples. Not JIT-compatible but useful for debugging."""
-    board = state[1]
-    # Convert to numpy for processing
-    board_np = jnp.asarray(board)
-    legal_moves_array = jnp.argwhere(board_np == 0)
-    # Convert to Python list of tuples for easier handling
-    legal_moves = [(int(move[0]), int(move[1])) for move in legal_moves_array]
-    return legal_moves
+@jax.jit
+def get_action_mask(state: jnp.ndarray) -> jnp.ndarray:
+    """
+    Return a mask of shape (9,) where 1 => legal move, 0 => illegal.
+    A move is legal if the corresponding board cell == 0.
+    """
+    board_flat = state[1:]                 # shape (9,)
+    return (board_flat == 0).astype(jnp.int32)
 
 @staticmethod
-def get_action_mask(state) -> jnp.ndarray:
-    """Get a flattened action mask where 1 indicates a legal move."""
-    board = state[1]
-    # Create a mask where empty cells (0) become valid moves (1) and occupied cells become invalid (0)
-    mask = (board == 0).astype(jnp.int32)
-    # Flatten to a 9-element array
-    return mask.flatten()
-
-@staticmethod
-def action_idx_to_position(action_idx: int) -> Tuple[int, int]:
-    """Convert a flat action index (0-8) to a board position (row, col)."""
-    row = action_idx // 3
-    col = action_idx % 3
-    return (row, col)
-
-@staticmethod
+@jax.jit
 def action_mask_to_indices(action_mask: jnp.ndarray) -> jnp.ndarray:
-    """Convert an action mask to array of valid action indices. JIT-compatible."""
-    all_indices = jnp.arange(9)
-    # Only select the ones where the mask is 1
-    # This avoids the nonzero operation completely
-    return all_indices[action_mask == 1]
+    """
+    Convert an action mask (shape (9,)) into the valid action indices.
+    Returns a 1D array of shape (N,) containing the legal move indices.
+    """
+    # jnp.where(condition) returns a tuple (indices,) 
+    # so we take [0] to get the array of indices.
+    return jnp.where(action_mask == 1)[0]
 
 @staticmethod
 @jax.jit
-def make_move(state, action_idx: int):
-    """Make a move on the board using a flattened action index."""
-    turn, board = state
-    
-    # Convert action index to 2D position
-    row = action_idx // 3
-    col = action_idx % 3
-    
-    # Create updated board (immutably)
-    updated_board = board.at[row, col].set(turn)
-    
-    # Switch turns
+def make_move(state: jnp.ndarray, action_idx: int) -> jnp.ndarray:
+    """
+    Place the current player's marker at 'action_idx' (0..8).
+    Returns the updated state with the player's turn flipped.
+    """
+    turn = state[0]
+    board_flat = state[1:]  # shape (9,)
+
+    # Place 'turn' in the chosen cell
+    new_board_flat = board_flat.at[action_idx].set(turn)
+
+    # Flip turn
     new_turn = -turn
-    
-    return [new_turn, updated_board]
+
+    # Return the new state
+    return jnp.concatenate([jnp.array([new_turn], dtype=jnp.int32),
+                            new_board_flat])
 
 @staticmethod
 @jax.jit
-def check_game_state(state):
+def check_game_state(state: jnp.ndarray) -> tuple:
     """
-    Check if the game is over and determine the winner.
-    Returns (is_terminal, reward)
+    Check if the game is over (win or draw) and return:
+        (is_terminal, reward)
+    where reward = +1 if Player 1 wins, -1 if Player 2 wins, else 0.
     """
-    _, board = state
-    
-    # Check rows
-    row_sums = jnp.sum(board, axis=1)
-    player1_row_win = jnp.any(row_sums == 3)
-    player2_row_win = jnp.any(row_sums == -3)
-    
-    # Check columns
-    col_sums = jnp.sum(board, axis=0)
-    player1_col_win = jnp.any(col_sums == 3)
-    player2_col_win = jnp.any(col_sums == -3)
-    
-    # Check diagonals
-    diag_sum = jnp.sum(jnp.diag(board))
-    anti_diag_sum = jnp.sum(jnp.diag(jnp.fliplr(board)))
-    
-    player1_diag_win = (diag_sum == 3) | (anti_diag_sum == 3)
-    player2_diag_win = (diag_sum == -3) | (anti_diag_sum == -3)
-    
-    # Check if player 1 wins
-    player1_wins = player1_row_win | player1_col_win | player1_diag_win
-    
-    # Check if player 2 wins
-    player2_wins = player2_row_win | player2_col_win | player2_diag_win
-    
-    # Check for draw (all positions filled)
-    is_draw = jnp.all(board != 0)
-    
-    # Determine game state and reward
-    is_terminal = player1_wins | player2_wins | is_draw
-    
-    # Calculate reward
-    reward = jnp.where(player1_wins, 1, 
-                jnp.where(player2_wins, -1, 
-                jnp.where(is_draw, 0, 0)))
-    
+    board_flat = state[1:]             # shape (9,)
+    board_2d = board_flat.reshape((3, 3))
+
+    # Row/column sums
+    row_sums = jnp.sum(board_2d, axis=1)   # shape (3,)
+    col_sums = jnp.sum(board_2d, axis=0)   # shape (3,)
+
+    # Diagonals
+    diag_sum      = jnp.sum(jnp.diag(board_2d))
+    anti_diag_sum = jnp.sum(jnp.diag(jnp.fliplr(board_2d)))
+
+    # Player 1 (X) wins if sum == +3
+    p1_win = ((row_sums == 3).any() |
+                (col_sums == 3).any() |
+                (diag_sum == 3) |
+                (anti_diag_sum == 3))
+
+    # Player 2 (O) wins if sum == -3
+    p2_win = ((row_sums == -3).any() |
+                (col_sums == -3).any() |
+                (diag_sum == -3) |
+                (anti_diag_sum == -3))
+
+    # Draw if all cells are filled and no one has won
+    is_draw = jnp.all(board_flat != 0)
+
+    is_terminal = p1_win | p2_win | is_draw
+    reward = jnp.where(p1_win, 1,
+                jnp.where(p2_win, -1, 0))
+
     return is_terminal, reward
 
+# ----------------------------------------------------------------------
+# The following are *not* JIT-compatible because they have Python loops
+# or side effects. They are still useful for debugging or printing.
+# ----------------------------------------------------------------------
 
 @staticmethod
-def print_board(state):
-    """Print the board in a human-readable format."""
-    _, board = state
-    board_np = jnp.asarray(board)
-    
+def get_legal_moves_python(state) -> list:
+    """
+    Pure-Python version that returns a list of legal action indices.
+    (Not jitted because we produce a Python list, which is a side effect.)
+    """
+    mask = get_action_mask(state)
+    # Convert to a 1D numpy array of valid indices
+    valid_indices = jnp.where(mask == 1)[0]
+    return list(map(int, valid_indices))
+
+@staticmethod
+def print_board(state: jnp.ndarray):
+    """
+    Print the board in a human-readable format.
+    (Cannot be jitted because printing is a side effect.)
+    """
+    board_flat = state[1:]
+    board_2d = board_flat.reshape((3, 3))
+
     print("  0 1 2")
     print(" -------")
     for i in range(3):
-        row = []
+        row_chars = []
         for j in range(3):
-            if board_np[i, j] == 1:
-                row.append("X")
-            elif board_np[i, j] == -1:
-                row.append("O")
+            val = board_2d[i, j]
+            if val == 1:
+                row_chars.append("X")
+            elif val == -1:
+                row_chars.append("O")
             else:
-                row.append(" ")
-        print(f"{i}| {row[0]} {row[1]} {row[2]} |")
+                row_chars.append(" ")
+        print(f"{i}| {row_chars[0]} {row_chars[1]} {row_chars[2]} |")
     print(" -------")
+
