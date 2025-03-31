@@ -14,7 +14,6 @@ def generate_state() -> jnp.ndarray:
     board = jnp.zeros((9,), dtype=jnp.int32)            # empty board
     return jnp.concatenate([turn, board])               # shape (10,)
 
-@staticmethod
 @jax.jit
 def get_action_mask(state: jnp.ndarray) -> jnp.ndarray:
     """

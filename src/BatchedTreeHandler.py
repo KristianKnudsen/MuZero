@@ -18,6 +18,8 @@ def update(key, vals, *indices):
     """
     return key.at[indices].set(vals)
 
+batch_update = jax.vmap(update)
+
 #--------------------------------------------------------------------
 # TreeData with a batch dimension
 #   shapes: (batch_size, max_nodes, ...)
@@ -61,33 +63,11 @@ def create_tree(batch_size, hidden_size, max_nodes, num_actions) -> TreeData:
 # "Single" versions (assume each input is just one tree), no batch dimension
 #--------------------------------------------------------------------------
 
-def _init_root_single(tree_single, valid_actions_single, hidden_state_single, policy_logits_single):
-    """
-    Single-tree version of 'init_root': 
-    sets root node fields (parent = NO_PARENT, prior = softmax(...), etc.).
-    """
-    # mask invalid actions
-    mask = valid_actions_single.astype(jnp.float32)
-    masked_logits = jnp.where(mask == 1, policy_logits_single, -jnp.inf)
-    policy = jax.nn.softmax(masked_logits)
-
-    # All updates are for node_idx=0
-    tree_single = tree_single._replace(
-        parent_idx=update(tree_single.parent_idx, NO_PARENT, ROOT_INDEX),
-        root_valid_actions=valid_actions_single,
-        hidden_states=update(tree_single.hidden_states, hidden_state_single, ROOT_INDEX),
-        children_prior=update(tree_single.children_prior, policy, ROOT_INDEX)
-    )
-    return tree_single
-
-def _ucb_get_child_single(tree_single, node_idx, c1=1.25, c2=19652):
-    """
-    Single-tree version of 'ucb_get_child'.
-    """
-    total_visits = jnp.sum(tree_single.children_visits[node_idx])
-    q_values = tree_single.children_q_values[node_idx]
-    p_values = tree_single.children_prior[node_idx]
-    sa_visits = tree_single.children_visits[node_idx]
+def _ucb_get_child_single(tree, batch_i, node_idx, c1=1.25, c2=19652):
+    total_visits = jnp.sum(tree.children_visits[batch_i, node_idx])
+    q_values = tree.children_q_values[batch_i, node_idx]
+    p_values = tree.children_prior[batch_i, node_idx]
+    sa_visits = tree.children_visits[batch_i, node_idx]
 
     exploration = p_values * (
         jnp.sqrt(total_visits + 1e-8) / (1.0 + sa_visits)
@@ -95,32 +75,51 @@ def _ucb_get_child_single(tree_single, node_idx, c1=1.25, c2=19652):
     )
     return jnp.argmax(q_values + exploration)
 
-def _single_rollout_single(tree_single, max_depth=100, c1=1.25, c2=19652):
-    """
-    Single-tree version of a single rollout:
-      repeatedly select actions via UCB, descend,
-      stop if we find an unexpanded child or exceed max_depth.
-    Returns: (leaf_node_idx, action, new_expansion_bool)
-    """
 
+def _single_rollout_single(tree, batch_i, max_depth=100, c1=1.25, c2=19652):
+    """
+    Single-tree version of a single rollout, returning the leaf node index,
+    its hidden state, the selected action, and whether a new expansion occurred.
+    """
     def cond_fn(carry):
         node_idx, depth, found_new, _ = carry
-        keep_going = jnp.logical_and(~found_new, depth < max_depth)
-        return keep_going
+        return jnp.logical_and(~found_new, depth < max_depth)
 
     def body_fn(carry):
         node_idx, depth, found_new, _ = carry
-        action_chosen = _ucb_get_child_single(tree_single, node_idx, c1, c2)
-        child_idx = tree_single.children_idx[node_idx, action_chosen]
+        action_chosen = _ucb_get_child_single(tree, batch_i, node_idx, c1, c2)
+        child_idx = tree.children_idx[batch_i, node_idx, action_chosen]
         is_unexpanded = (child_idx == UNVISITED)
         found_new = found_new | is_unexpanded
 
         next_node = jnp.where(is_unexpanded, node_idx, child_idx)
-        return (next_node, depth+1, found_new, action_chosen)
+        return (next_node, depth + 1, found_new, action_chosen)
 
     init = (0, 0, False, UNVISITED)
     leaf_node_idx, _, new_expansion, action_final = jax.lax.while_loop(cond_fn, body_fn, init)
-    return leaf_node_idx, action_final, new_expansion
+    
+    # Retrieve the hidden state at the leaf node.
+    # tree.hidden_states has shape (batch_size, max_nodes, hidden_size)
+    # We index into batch_i and then leaf_node_idx to get shape (hidden_size,)
+    leaf_hidden_state = tree.hidden_states[batch_i, leaf_node_idx]
+    
+    return leaf_node_idx, leaf_hidden_state, action_final, new_expansion
+
+@jax.jit
+def single_rollout(tree, max_depth=100, c1=1.25, c2=19652):
+    """
+    Batched single rollout for a batch of trees.
+    Returns:
+      leaf_node_idx: jnp.ndarray of shape (batch_size,)
+      leaf_hidden_state: jnp.ndarray of shape (batch_size, hidden_size)
+      action_final: jnp.ndarray of shape (batch_size,)
+      new_expansion: jnp.ndarray of shape (batch_size,) (typically booleans)
+    """
+    batch_size = tree.parent_idx.shape[0]
+    indices = jnp.arange(batch_size)
+    return jax.vmap(lambda i: _single_rollout_single(tree, i, max_depth, c1, c2))(indices)
+
+
 
 def _backprop_single(tree_single, node_idx, value, discount, flip=True):
     """
@@ -162,73 +161,65 @@ def _backprop_single(tree_single, node_idx, value, discount, flip=True):
     _, cur_val, new_tree, _ = jax.lax.while_loop(cond_fn, body_fn, (cur_idx, cur_val, tree_single, flip_sign))
     return new_tree
 
-def _add_node_single(tree_single, parent_idx, action_from_parent, reward, child_hidden_state, child_prior):
+def _add_node_single(tree, batch_i, parent_idx, action_from_parent, reward, child_hidden_state, child_prior):
     """
-    Single-tree version of node expansion:
-      uses tree_single.next_node_index to assign new node ID.
+    Adds a node for a specific batch element `batch_i`.
     """
-    new_node_idx = tree_single.next_node_index
-    t = tree_single._replace(
-        parent_idx=update(tree_single.parent_idx, parent_idx, new_node_idx),
-        action_from_parent=update(tree_single.action_from_parent, action_from_parent, new_node_idx),
-        children_idx=update(tree_single.children_idx, new_node_idx, parent_idx, action_from_parent),
-        children_prior=update(tree_single.children_prior, child_prior, new_node_idx),
-        children_rewards=update(tree_single.children_rewards, reward, parent_idx, action_from_parent),
-        hidden_states=update(tree_single.hidden_states, child_hidden_state, new_node_idx),
-        next_node_index=tree_single.next_node_index + 1
-    )
-    return t, new_node_idx
+    new_node_idx = tree.next_node_index[batch_i]
 
-#--------------------------------------------------------------------------
-# Batched versions: we vmap the single-tree versions.
-#--------------------------------------------------------------------------
+    tree = tree._replace(
+        parent_idx=tree.parent_idx.at[batch_i, new_node_idx].set(parent_idx),
+        action_from_parent=tree.action_from_parent.at[batch_i, new_node_idx].set(action_from_parent),
+        children_idx=tree.children_idx.at[batch_i, parent_idx, action_from_parent].set(new_node_idx),
+        children_prior=tree.children_prior.at[batch_i, new_node_idx].set(child_prior),
+        children_rewards=tree.children_rewards.at[batch_i, parent_idx, action_from_parent].set(reward),
+        hidden_states=tree.hidden_states.at[batch_i, new_node_idx].set(child_hidden_state),
+        next_node_index=tree.next_node_index.at[batch_i].add(1),
+    )
+
+    return tree, new_node_idx
+
+
+@jax.jit
+def add_node(tree, parents, actions, rewards, child_hidden_states, child_priors):
+    batch_size = tree.parent_idx.shape[0]
+    batch_indices = jnp.arange(batch_size)
+
+    def add_one(i, p_idx, act, rew, child_hs, child_pr):
+        return _add_node_single(tree, i, p_idx, act, rew, child_hs, child_pr)
+
+    return jax.vmap(add_one)(
+        batch_indices, parents, actions, rewards, child_hidden_states, child_priors
+    )
+
 
 @jax.jit
 def init_root(tree, root_valid_actions, hidden_states, policy_logits):
     """
-    Batched initialization of the root nodes for a batch of trees.
-
-    Args:
-      tree: TreeData containing a batch of trees.
-            - tree.node_visits, tree.parent_idx, etc. have shape (batch_size, max_nodes, ...)
-      root_valid_actions: jnp.ndarray of shape (batch_size, num_actions)
-            - Each row indicates which actions are valid for the corresponding tree's root.
-      hidden_states: jnp.ndarray of shape (batch_size, hidden_size)
-            - The initial hidden state for each tree's root node.
-      policy_logits: jnp.ndarray of shape (batch_size, num_actions)
-            - The raw logits from which the action priors are computed.
-
-    Returns:
-      A new TreeData instance where, for each tree in the batch:
-         - The root node (index 0) has its parent set to NO_PARENT.
-         - The hidden state of the root node is updated.
-         - The prior probabilities at the root are computed via softmax over masked logits.
-         - The valid actions at the root are set.
-      The output TreeData has the same batch dimensions as the input.
+    Batched initialization of the root node for each tree in 'tree'.
+    'tree' has shape (batch_size, max_nodes, ...)
+    'root_valid_actions': (batch_size, num_actions)
+    'hidden_states': (batch_size, hidden_size)
+    'policy_logits': (batch_size, num_actions)
     """
-    return jax.vmap(_init_root_single)(
-        tree, root_valid_actions, hidden_states, policy_logits
+
+    # Recommended to convert to matchin datatype.
+    mask = root_valid_actions.astype(jnp.float32)                          # (batch_size, num_actions)
+    masked_logits = jnp.where(mask == 1, policy_logits, -jnp.inf)          # (batch_size, num_actions)
+    policy = jax.nn.softmax(masked_logits)                                 # (batch_size, num_actions)
+
+    tree = tree._replace(
+        parent_idx=tree.parent_idx.at[:, ROOT_INDEX].set(NO_PARENT),
+        # store valid actions for each batch’s root
+        root_valid_actions=root_valid_actions,
+        # hidden state of root node
+        hidden_states=tree.hidden_states.at[:, ROOT_INDEX].set(hidden_states),
+        # prior policy for root node
+        children_prior=tree.children_prior.at[:, ROOT_INDEX].set(policy),
     )
+    return tree
 
-@jax.jit
-def single_rollout(tree, max_depth=100, c1=1.25, c2=19652):
-    """
-    Batched single rollout for a batch of trees.
 
-    Args:
-      tree: TreeData with a batch dimension, i.e. all arrays in tree have shape (batch_size, ...)
-      max_depth: int scalar, the maximum search depth allowed per rollout.
-      c1, c2: float scalars, constants used in the UCB exploration term.
-
-    Returns:
-      A tuple of three jnp.ndarrays, each with shape (batch_size,):
-         - leaf_node_indices: the final node index reached for each tree.
-         - final_actions: the action chosen at the leaf for each tree.
-         - new_expansion_flags: boolean flags indicating whether a new (unexpanded) edge was found.
-    """
-    return jax.vmap(_single_rollout_single, in_axes=(0, None, None, None))(
-        tree, max_depth, c1, c2
-    )
 
 @jax.jit
 def backpropagate(tree, node_indices, values, discount, flip=True):
@@ -251,21 +242,3 @@ def backpropagate(tree, node_indices, values, discount, flip=True):
     return jax.vmap(_backprop_single, in_axes=(0, 0, 0, None, None))(
         tree, node_indices, values, discount, flip
     )
-
-
-@jax.jit
-def add_node(tree, parents, actions, rewards, child_hidden_states, child_priors):
-    """
-    Batched add_node: each entry is a separate addition in the batch.
-      parents, actions, rewards => shape [batch_size]
-      child_hidden_states => shape [batch_size, hidden_size]
-      child_priors => shape [batch_size, num_actions]
-    Returns (updated_tree, new_node_indices) with new_node_indices shape [batch_size].
-    """
-    def add_one(tree_single, p_idx, act, rew, child_hs, child_pr):
-        return _add_node_single(tree_single, p_idx, act, rew, child_hs, child_pr)
-
-    new_trees, new_ids = jax.vmap(add_one)(
-        tree, parents, actions, rewards, child_hidden_states, child_priors
-    )
-    return new_trees, new_ids
