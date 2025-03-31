@@ -81,25 +81,22 @@ def infer_root(h, f, batch):
     p_logits, v_0 = f(s_0)
     return s_0, v_0, p_logits
 
-@nnx.jit
+@nnx.jit(static_argnames=("action_dim",))
 def step_hidden_state(g, f, batch, action_dim):
-    """
-    Params:
-        g: Dynamics model
-        f: prediction model
-        batch: Batch of hidden states and actions
-    returns:
-        s_k: next hidden state
-        v_k: next state value
-        p_k: next policy logits
-    """
-    a = batch['a']  # shape [B], e.g., [0, 2, 1]
-    a_onehot = jax.nn.one_hot(a, action_dim)  # shape [B, 4]
+    # batch['s'] has shape (B, hidden_size)
+    # batch['a'] has shape (B,)
+    a = batch['a']
+    a_onehot = jax.nn.one_hot(a, action_dim)  # (B, action_dim)
+    x = jnp.concatenate([batch['s'], a_onehot], axis=-1)  # (B, hidden_size + action_dim)
 
-    x = jnp.concatenate([batch['s'], a_onehot], axis=-1)
-    s_k = g(x)
-    p_k, v_k = f(s_k)
-    return s_k, v_k, p_k
+    # g(x) returns (s_k, r_hat)
+    s_k, r_hat = g(x)  # s_k: (B, hidden_size), r_hat: (B,)
+
+    # Now pass s_k (not the tuple) to your prediction model
+    p_k, v_k = f(s_k)  # p_k: (B, action_dim), v_k: (B,1)
+
+    return s_k, r_hat, p_k, v_k
+
 
 # Function derived from https://flax.readthedocs.io/en/latest/mnist_tutorial.html
 
