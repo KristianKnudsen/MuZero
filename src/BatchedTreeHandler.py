@@ -80,26 +80,11 @@ def init_root(tree, root_valid_actions, hidden_states, policy_logits):
     )
     return tree
 
-#--------------------------------------------------------------------------
-# "Single" versions (assume each input is just one tree), no batch dimension
-#--------------------------------------------------------------------------
-
-import jax
-import jax.numpy as jnp
-from typing import NamedTuple
-
-ROOT_INDEX = 0
-NO_PARENT = -1
-UNVISITED = -1
-
-# Same partial-update helper:
-def update(key, vals, *indices):
-    return key.at[indices].set(vals)
-
 # ---------------------------------------------------------------------
 # Single-tree versions (assume each field has shape (max_nodes, ...) with no batch dimension)
 # ---------------------------------------------------------------------
 
+@jax.jit
 def _ucb_get_child_single(tree_single, node_idx, c1=1.25, c2=19652):
     """
     UCB action selection for a *single tree* (no batch dimension).
@@ -121,6 +106,7 @@ def _ucb_get_child_single(tree_single, node_idx, c1=1.25, c2=19652):
     )
     return jnp.argmax(q_values + exploration)
 
+@jax.jit
 def _single_rollout_single(tree_single, max_depth=100, c1=1.25, c2=19652):
     """
     Single-tree rollout: repeatedly calls _ucb_get_child_single until it hits
@@ -182,7 +168,7 @@ def single_rollout(tree, max_depth=100, c1=1.25, c2=19652):
         in_axes=(0, None, None, None)  
     )(tree, max_depth, c1, c2)
 
-
+@jax.jit
 def _backprop_single(tree_single, node_idx, value, discount, flip=True):
     """
     Single-tree version of 'backpropagate'.
@@ -258,6 +244,7 @@ def backpropagate(tree, node_indices, values, discount, flip=True):
         in_axes=(0, 0, 0, None, None)
     )(tree, node_indices, values, discount, flip)
 
+@jax.jit
 def _add_node_single(tree, parent_idx, action_from_parent, reward, child_hidden_state, child_prior):
     """
     Adds a node to a single tree (no batch index).
