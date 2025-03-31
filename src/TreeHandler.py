@@ -25,6 +25,8 @@ class TreeData(NamedTuple):
 def update(key, vals, *indices):
     return key.at[indices].set(vals)
 
+batch_update = jax.vmap(update)
+
 def create_tree(hidden_size, max_nodes, num_actions):
     return TreeData(
         node_visits=jnp.zeros(max_nodes, dtype=jnp.int32),
@@ -42,39 +44,18 @@ def create_tree(hidden_size, max_nodes, num_actions):
         num_actions=num_actions
     )
 
-def backpropagate(tree, node_idx, value, discount):
-    current_idx = node_idx
-    current_value = value
-
-    while current_idx != ROOT_INDEX:
-        parent_idx = tree.parent_idx[current_idx]
-        action = tree.action_from_parent[current_idx]
-        reward = tree.children_rewards[parent_idx, action]
-        sa_visits = tree.children_visits[parent_idx, action]
-        s_visits = tree.node_visits[parent_idx]
-        q_old = tree.children_q_values[parent_idx, action]
-
-        sa_visits = sa_visits + 1
-        s_visits = s_visits + 1
-
-        current_value = reward + discount * (-current_value)
-        q_new = q_old + (current_value - q_old) / sa_visits
-
-        tree = tree._replace(
-            children_q_values=update(tree.children_q_values, q_new, parent_idx, action),
-            children_visits=update(tree.children_visits, sa_visits, parent_idx, action),
-            node_visits=update(tree.node_visits, s_visits, parent_idx)
-        )
-
-        current_idx = parent_idx
-
-    return tree
-
 def has_children(tree, node_idx):
     return jnp.any(tree.children_idx[node_idx] != UNVISITED)
 
 @jax.jit
-def init_root(tree: TreeData, root_valid_actions, hidden_state, policy):
+def init_root(tree: TreeData, root_valid_actions, hidden_state, policy_logits):
+    # Mask invalid actions
+    mask = root_valid_actions.astype(jnp.float32)
+    masked_logits = jnp.where(mask == 1.0, policy_logits, -jnp.inf)
+
+    # Softmax over masked logits
+    policy = jax.nn.softmax(masked_logits, axis=-1)
+
     return tree._replace(
         parent_idx=update(tree.parent_idx, NO_PARENT, ROOT_INDEX),
         root_valid_actions=root_valid_actions,
@@ -82,7 +63,7 @@ def init_root(tree: TreeData, root_valid_actions, hidden_state, policy):
         children_prior=update(tree.children_prior, policy, ROOT_INDEX)
     )
 
-
+@jax.jit
 def ucb_get_child(tree: TreeData, node_idx, c1=1.25, c2=19652):
     total_visits = jnp.sum(tree.children_visits[node_idx])
 
@@ -99,6 +80,53 @@ def ucb_get_child(tree: TreeData, node_idx, c1=1.25, c2=19652):
     )
 
     return jnp.argmax(q_values + exploration_term)
+
+@jax.jit
+def backpropagate(tree, node_idx, value, discount, flip=True):
+    current_idx = node_idx
+    current_value = value
+
+    flip_sign = jnp.where(flip, -1.0, 1.0)
+
+    def cond_fn(state):
+        current_idx, *_ = state
+        return current_idx != ROOT_INDEX
+
+    def body_fn(state):
+        current_idx, current_value, tree, flip_sign = state
+
+        parent_idx = tree.parent_idx[current_idx]
+        action = tree.action_from_parent[current_idx]
+
+        reward = tree.children_rewards[parent_idx, action]
+        sa_visits = tree.children_visits[parent_idx, action]
+        s_visits = tree.node_visits[parent_idx]
+        q_old = tree.children_q_values[parent_idx, action]
+
+        sa_visits += 1
+        s_visits += 1
+
+        current_value = reward + discount * (flip_sign * current_value)
+        flip_sign = jnp.where(flip, -flip_sign, flip_sign)  # alternate if flip=True
+
+        q_new = q_old + (current_value - q_old) / sa_visits
+
+        tree = tree._replace(
+            children_q_values=update(tree.children_q_values, q_new, parent_idx, action),
+            children_visits=update(tree.children_visits, sa_visits, parent_idx, action),
+            node_visits=update(tree.node_visits, s_visits, parent_idx)
+        )
+
+        return parent_idx, current_value, tree, flip_sign
+
+    # Use lax.while_loop to keep it jit-compatible
+    current_idx, current_value, tree, _ = jax.lax.while_loop(
+        cond_fn,
+        body_fn,
+        (current_idx, current_value, tree, flip_sign)
+    )
+
+    return tree
 
 @jax.jit
 def add_node(tree, 
@@ -122,11 +150,8 @@ def add_node(tree,
     
     return updated_tree, new_node_idx
 
-import jax
-import jax.numpy as jnp
-
 @jax.jit
-def single_rollout(tree: TreeData, max_depth=10, c1=1.25, c2=19652):
+def single_rollout(tree: TreeData, max_depth=100, c1=1.25, c2=19652):
     """
     Performs a single MCTS rollout by repeatedly calling ucb_get_child(...)
     and descending the tree until:

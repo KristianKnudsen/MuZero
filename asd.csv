@@ -1,0 +1,13 @@
+Hyperparameter,Typical Notation,Role in MuZero
+Unroll Length,K,"How many steps to unroll during training."
+Bootstrapping Horizon,n,"Number of steps for bootstrapping value targets."
+Discount Factor,γ,"Weighs future rewards relative to immediate ones."
+Temperature,τ,"Controls the exploration/exploitation in the softmax policy."
+Dirichlet α,α,"Concentration parameter for Dirichlet noise."
+Dirichlet Noise Weight,ε,"Amount of noise added to the root policy distribution."
+UCB Constants,"c₁, c₂","Balances exploration vs. exploitation in MCTS action selection."
+Learning Rate,–,"Controls the magnitude of weight updates during training."
+Batch Size,–,"Number of samples per training update."
+Replay Buffer Size,–,"Total number of experiences stored for training."
+MCTS Simulations,–,"Number of simulations per decision step."
+Optimizer Settings,–,"Additional parameters like momentum, weight decay, etc."
