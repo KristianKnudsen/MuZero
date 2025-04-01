@@ -56,29 +56,27 @@ def create_tree(batch_size, hidden_size, max_nodes, num_actions) -> TreeData:
     )
 
 @jax.jit
-def init_root(tree, root_valid_actions, hidden_states, policy_logits):
-    """
-    Batched initialization of the root node for each tree in 'tree'.
-    'tree' has shape (batch_size, max_nodes, ...)
-    'root_valid_actions': (batch_size, num_actions)
-    'hidden_states': (batch_size, hidden_size)
-    'policy_logits': (batch_size, num_actions)
-    """
-    # Recommended to convert to matchin datatype.
-    mask = root_valid_actions.astype(jnp.float32)                          # (batch_size, num_actions)
-    masked_logits = jnp.where(mask == 1, policy_logits, -jnp.inf)          # (batch_size, num_actions)
-    policy = jax.nn.softmax(masked_logits)                                 # (batch_size, num_actions)
+def init_root(tree, root_valid_actions, hidden_states, policy_logits, rng, d_noise=True, epsilon=0.25, alpha=0.3):
+    mask = root_valid_actions.astype(jnp.float32)
+    masked_logits = jnp.where(mask == 1, policy_logits, -jnp.inf)
+    policy = jax.nn.softmax(masked_logits)
+
+    if d_noise:
+        noise = jax.random.dirichlet(rng, alpha * jnp.ones(policy.shape[-1]), shape=(policy.shape[0],))
+        noise = noise * mask
+        noise = noise / (noise.sum(axis=1, keepdims=True) + 1e-8)
+        policy = (1 - epsilon) * policy + epsilon * noise
+        policy = policy * mask
+        policy = policy / (policy.sum(axis=1, keepdims=True) + 1e-8)
 
     tree = tree._replace(
         parent_idx=tree.parent_idx.at[:, ROOT_INDEX].set(NO_PARENT),
-        # store valid actions for each batch’s root
         root_valid_actions=root_valid_actions,
-        # hidden state of root node
         hidden_states=tree.hidden_states.at[:, ROOT_INDEX].set(hidden_states),
-        # prior policy for root node
         children_prior=tree.children_prior.at[:, ROOT_INDEX].set(policy),
     )
     return tree
+
 
 # ---------------------------------------------------------------------
 # Single-tree versions (assume each field has shape (max_nodes, ...) with no batch dimension)
@@ -146,7 +144,7 @@ def _single_rollout_single(tree_single, max_depth=100, c1=1.25, c2=19652):
 # Batched version: we vmap _single_rollout_single over axis=0 of `tree`
 # ---------------------------------------------------------------------
 @jax.jit
-def single_rollout(tree, max_depth=100, c1=1.25, c2=19652):
+def single_rollout(tree, max_depth=99000, c1=1.25, c2=19652):
     """
     Batched single rollout for a batch of trees.
 

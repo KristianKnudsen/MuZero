@@ -34,7 +34,6 @@ def action_mask_to_indices(action_mask: jnp.ndarray) -> jnp.ndarray:
     # so we take [0] to get the array of indices.
     return jnp.where(action_mask == 1)[0]
 
-@staticmethod
 @jax.jit
 def make_move(state: jnp.ndarray, action_idx: int) -> jnp.ndarray:
     """
@@ -110,7 +109,6 @@ def get_legal_moves_python(state) -> list:
     valid_indices = jnp.where(mask == 1)[0]
     return list(map(int, valid_indices))
 
-@staticmethod
 def print_board(state: jnp.ndarray):
     """
     Print the board in a human-readable format.
