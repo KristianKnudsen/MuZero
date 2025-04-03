@@ -37,6 +37,7 @@ class TreeData(NamedTuple):
     hidden_states: jnp.ndarray        # (batch_size, max_nodes, hidden_size)
     next_node_index: jnp.ndarray      # (batch_size,)
 
+@jax.jit
 def create_tree(batch_size, hidden_size, max_nodes, num_actions) -> TreeData:
     """
     Initializes a batch of trees, each with max_nodes capacity.
@@ -53,6 +54,22 @@ def create_tree(batch_size, hidden_size, max_nodes, num_actions) -> TreeData:
         children_visits=jnp.zeros((batch_size, max_nodes, num_actions), dtype=jnp.int32),
         hidden_states=jnp.zeros((batch_size, max_nodes, hidden_size), dtype=jnp.float32),
         next_node_index=jnp.ones((batch_size,), dtype=jnp.int32)
+    )
+
+@jax.jit
+def reset_tree(tree: TreeData) -> TreeData:
+    return tree._replace(
+        node_visits=jnp.zeros_like(tree.node_visits),
+        parent_idx=jnp.full_like(tree.parent_idx, NO_PARENT),
+        root_valid_actions=jnp.ones_like(tree.root_valid_actions),
+        action_from_parent=jnp.full_like(tree.action_from_parent, UNVISITED),
+        children_idx=jnp.full_like(tree.children_idx, UNVISITED),
+        children_prior=jnp.zeros_like(tree.children_prior),
+        children_q_values=jnp.zeros_like(tree.children_q_values),
+        children_rewards=jnp.zeros_like(tree.children_rewards),
+        children_visits=jnp.zeros_like(tree.children_visits),
+        hidden_states=jnp.zeros_like(tree.hidden_states),
+        next_node_index=jnp.ones_like(tree.next_node_index),
     )
 
 @jax.jit
