@@ -37,7 +37,6 @@ class TreeData(NamedTuple):
     hidden_states: jnp.ndarray        # (batch_size, max_nodes, hidden_size)
     next_node_index: jnp.ndarray      # (batch_size,)
 
-@jax.jit
 def create_tree(batch_size, hidden_size, max_nodes, num_actions) -> TreeData:
     """
     Initializes a batch of trees, each with max_nodes capacity.
