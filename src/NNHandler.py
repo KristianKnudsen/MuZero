@@ -17,7 +17,7 @@ class Prediction_nn(nnx.Module):
   def __init__(self, *, rngs: nnx.Rngs, hidden_size, action_dim):
     # Define a fully connected network with no convolutional layers
     # Assuming input is already flattened or will be flattened before passing
-    self.linear1 = nnx.Linear(hidden_size, 56, rngs=rngs)  # Assuming 28x28 input (e.g., MNIST)
+    self.linear1 = nnx.Linear(hidden_size, 56, rngs=rngs) 
     self.linear2 = nnx.Linear(56, 72, rngs=rngs)
     self.value = nnx.Linear(72, 1, rngs=rngs)
     self.policy = nnx.Linear(72, action_dim, rngs=rngs)
@@ -50,7 +50,7 @@ class Dynamics_nn(nnx.Module):
   def __init__(self, *, rngs: nnx.Rngs, hidden_size, action_dim):
     # Define a fully connected network with no convolutional layers
     # Assuming input is already flattened or will be flattened before passing
-    self.linear1 = nnx.Linear(hidden_size+action_dim, 560, rngs=rngs)  # Assuming 28x28 input (e.g., MNIST)
+    self.linear1 = nnx.Linear(hidden_size+action_dim, 560, rngs=rngs)  
     self.linear2 = nnx.Linear(560, 260, rngs=rngs)
     self.hidden_head = nnx.Linear(260, hidden_size, rngs=rngs)
     self.reward_head = nnx.Linear(260, 1, rngs=rngs)
@@ -97,56 +97,64 @@ def step_hidden_state(g, f, batch, action_dim):
 
     return s_k, r_hat, p_k, v_k
 
-
-# Function derived from https://flax.readthedocs.io/en/latest/mnist_tutorial.html
-
-def loss_fn(model: Prediction_nn, batch):
-    policy_logits, value = model(batch['image'])
-    
-    # Policy loss: classification
-    policy_loss = optax.softmax_cross_entropy_with_integer_labels(
-        logits=policy_logits, labels=batch['policy_target']
-    ).mean()
-
-    # Value loss: regression (MSE or L2)
-    value_loss = jnp.mean((value.squeeze() - batch['value_target']) ** 2)
-
-    total_loss = policy_loss + value_loss
-    return total_loss, (policy_logits, value)
-
-
 @nnx.jit
-def train_step(model: Prediction_nn, optimizer: nnx.Optimizer, metrics: nnx.MultiMetric, batch):
-    """Train for a single step."""
-    grad_fn = nnx.value_and_grad(loss_fn, has_aux=True)
-    (loss, (policy_logits, value)), grads = grad_fn(model, batch)
+def muzero_loss_fn(models, batch):
+    repr_model = models["repr"]
+    pred_model = models["pred"]
+    dyn_model = models["dyn"]
 
-    # Log everything separately
-    metrics.update(
-        loss=loss,
-        policy_logits=policy_logits,
-        policy_labels=batch['policy_target'],
-        value=value,
-        value_target=batch['value_target'],
+    obs = batch.obs                         # (B, obs_dim)
+    actions = batch.actions                 # (B, K)
+    rewards = batch.rewards                 # (B, K)
+    policies = batch.policies               # (B, K, A)
+    value_target = batch.value_target       # (B, K)
+    valid_mask = batch.valid_mask           # (B, K)
+
+    s = repr_model(obs)                     # (B, hidden_size)
+    logits_list, value_list, reward_list = [], [], []
+
+    p_logits, v = pred_model(s)
+    logits_list.append(p_logits)
+    value_list.append(v.squeeze(-1))        # step 0
+
+    for k in range(actions.shape[1]):
+        a = actions[:, k]
+        a_onehot = jax.nn.one_hot(a, logits_list[0].shape[-1])
+        s_input = jnp.concatenate([s, a_onehot], axis=-1)
+        s, r = dyn_model(s_input)
+        p_logits, v = pred_model(s)
+
+        reward_list.append(r)               # step k reward
+        value_list.append(v.squeeze(-1))    # step k+1 value
+        logits_list.append(p_logits)
+
+    pred_values = jnp.stack(value_list[:-1], axis=1)     # (B, K) from t+1 to t+K
+    pred_rewards = jnp.stack(reward_list, axis=1)        # (B, K)
+    pred_logits = jnp.stack(logits_list[:-1], axis=1)    # (B, K, A)
+
+    # Value loss over all steps using valid mask
+    value_loss = jnp.sum(((pred_values - value_target) ** 2) * valid_mask) / (jnp.sum(valid_mask) + 1e-8)
+
+    reward_loss = jnp.sum(((pred_rewards - rewards) ** 2) * valid_mask) / (jnp.sum(valid_mask) + 1e-8)
+
+    policy_loss = optax.softmax_cross_entropy(
+        logits=pred_logits,
+        labels=policies
     )
-    
-    optimizer.update(grads)
+    policy_loss = jnp.sum(policy_loss * valid_mask) / (jnp.sum(valid_mask) + 1e-8)
+
+    total_loss = value_loss + reward_loss + policy_loss
+    return total_loss, (value_loss, reward_loss, policy_loss)
 
 @nnx.jit
-def eval_step(model: Prediction_nn, metrics: nnx.MultiMetric, batch):
-    loss, (policy_logits, value) = loss_fn(model, batch)
-    
-    metrics.update(
-        loss=loss,
-        policy_logits=policy_logits,
-        policy_labels=batch['policy_target'],
-        value=value,
-        value_target=batch['value_target'],
-    )
+def train_step(models: dict[str, nnx.Module], optimizers: dict[str, nnx.Optimizer], batch):
+    def loss_fn(models):
+        return muzero_loss_fn(models, batch)
 
-@nnx.jit
-def pred_step(model: Prediction_nn, batch):
-    policy_logits, value = model(batch['image'])
-    action = policy_logits.argmax(axis=1)
-    return action, value
+    (loss, aux), grads = nnx.value_and_grad(loss_fn, has_aux=True)(models)
 
+    optimizers["repr"].update(grads["repr"])
+    optimizers["pred"].update(grads["pred"])
+    optimizers["dyn"].update(grads["dyn"])
+
+    return loss, aux

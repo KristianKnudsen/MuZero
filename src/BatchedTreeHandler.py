@@ -19,6 +19,8 @@ def update(key, vals, *indices):
     return key.at[indices].set(vals)
 
 batch_update = jax.vmap(update)
+# Outdated ^
+
 
 #--------------------------------------------------------------------
 # TreeData with a batch dimension

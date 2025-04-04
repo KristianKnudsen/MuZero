@@ -1,6 +1,7 @@
 from typing import NamedTuple
 import jax
 import jax.numpy as jnp
+from jax import lax
 
 class BatchedReplayBuffer(NamedTuple):
     observations: jnp.ndarray    # (batch_size, buffer_size, max_game_len, obs_dim)
@@ -35,7 +36,7 @@ def reset_batched_replay_buffer(buffer: BatchedReplayBuffer) -> BatchedReplayBuf
     )
 
 @jax.jit
-def _add_single_game(observations, actions, rewards, policies, values,
+def _add_single_obs(observations, actions, rewards, policies, values,
                      last_move_idx, last_game_idx,
                      obs, action, reward, policy, value, terminated):
 
@@ -53,9 +54,9 @@ def _add_single_game(observations, actions, rewards, policies, values,
 
 @jax.jit
 def add_games(buffer: BatchedReplayBuffer,
-              obs, actions, rewards, policys, values, terminated_masks):
+              obs, actions, rewards, policies, values, terminated_masks):
 
-    o, a, r, p, v, l = jax.vmap(_add_single_game)(
+    o, a, r, p, v, l = jax.vmap(_add_single_obs)(
         buffer.observations,
         buffer.actions,
         buffer.rewards,
@@ -64,7 +65,7 @@ def add_games(buffer: BatchedReplayBuffer,
         buffer.last_move_idx,
         buffer.last_game_idx,
 
-        obs, actions, rewards, policys, values, terminated_masks
+        obs, actions, rewards, policies, values, terminated_masks
     )
 
     return buffer._replace(
@@ -89,106 +90,84 @@ class SampledBatch(NamedTuple):
     value_target: jnp.ndarray    # (n,)
     valid_mask: jnp.ndarray      # (n, unroll_steps)
 
-import jax
-import jax.numpy as jnp
-from jax import lax
-from typing import NamedTuple
-
-class SampledBatch(NamedTuple):
-    obs: jnp.ndarray
-    actions: jnp.ndarray
-    rewards: jnp.ndarray
-    policies: jnp.ndarray
-    value_target: jnp.ndarray
-    valid_mask: jnp.ndarray
-
 def sample_batch(
-    buffer,               # your BatchedReplayBuffer
-    rng: jax.Array,
+    buffer,
+    rng: jnp.ndarray,
     n: int,
     unroll_steps: int,
     td_steps: int,
     discount: float,
-):
-    """
-    Sample n items from the buffer, each unrolled for `unroll_steps`.
-    Use dynamic slicing (lax.dynamic_slice) to avoid shape errors.
-    """
+    lambda_: float = 1.0
+) -> SampledBatch:
     batch_size, buffer_size, max_game_len, obs_dim = buffer.observations.shape
     num_actions = buffer.policies.shape[-1]
     total_games = batch_size * buffer_size
 
-    rng, game_rng, time_rng = jax.random.split(rng, 3)
+    rng, rng_game, rng_t = jax.random.split(rng, 3)
 
-    # 1. sample which games
-    flat_idx = jax.random.randint(game_rng, (n,), 0, total_games)
+    flat_idx = jax.random.randint(rng_game, (n,), 0, total_games)
     b_idx = flat_idx // buffer_size
     g_idx = flat_idx % buffer_size
 
-    # 2. sample a valid start time
-    last_t = buffer.last_move_idx[b_idx, g_idx]  # shape: (n,)
-    # can't start beyond (last_t - unroll_steps)
-    max_start = jnp.clip(last_t - unroll_steps, 0, max_game_len - unroll_steps)
-    t_idx = jax.random.randint(time_rng, (n,), 0, max_start + 1)
+    last_t = buffer.last_move_idx[b_idx, g_idx]
+    t_idx = jax.random.randint(rng_t, (n,), 0, last_t + 1)
 
     def get_sample(b, g, t, last_t):
-        """
-        Gathers a single sample from the buffer:
-        - obs at index (t)
-        - unroll of length unroll_steps for actions, rewards, policies
-        - mask to handle partial episode
-        - TD target for value
-        """
-        # obs is single-index => direct indexing is okay, because (b, g, t) is a single int
-        obs = buffer.observations[b, g, t]  # shape: (obs_dim,)
-
-        # dynamic_slice for [t : t+unroll_steps]
+        obs = buffer.observations[b, g, t]
         actions = lax.dynamic_slice(buffer.actions[b, g], (t,), (unroll_steps,))
         rewards = lax.dynamic_slice(buffer.rewards[b, g], (t,), (unroll_steps,))
-        # policies => shape: (max_game_len, num_actions)
-        policies = lax.dynamic_slice(
-            buffer.policies[b, g],
-            (t, 0),
-            (unroll_steps, num_actions)
-        )
+        policies = lax.dynamic_slice(buffer.policies[b, g], (t, 0), (unroll_steps, num_actions))
 
-        # Mask: how many steps remain until the game ends?
-        # If last_t=15 and t=10 => valid_len = 6 means we have steps 10..15
-        # unroll_steps=8 => only 6 are valid
         valid_len = jnp.maximum(0, last_t - t + 1)
         step_range = jnp.arange(unroll_steps)
-        valid_mask = (step_range < valid_len).astype(jnp.float32)  # shape: (unroll_steps,)
+        valid_mask = (step_range < valid_len).astype(jnp.float32)
 
-        # Compute the multi-step value target
-        # We'll gather td_steps rewards => [t : t+td_steps]
-        # or fewer if near episode end
-        rewards_td = lax.dynamic_slice(buffer.rewards[b, g], (t,), (td_steps,))
+        def compute_value_target(i, carry):
+            _, value_array = carry
 
-        # If t+td_steps < max_game_len, bootstrap from buffer.values[b, g, t+td_steps]
-        # else 0
-        in_bounds = (t + td_steps) < max_game_len
-        # read the single value at index (t + td_steps)
-        possible_bootstrap = lax.dynamic_slice(buffer.values[b, g], (t + td_steps,), (1,))
-        bootstrap_value = jnp.where(in_bounds, possible_bootstrap[0], 0.0)
+            # t+k index
+            tk = t + i
 
-        # discounted sum of rewards
-        discount_factors = discount ** jnp.arange(td_steps)
-        discounted_rewards = jnp.sum(rewards_td * discount_factors)
+            # rewards from t+k to t+k+td_steps
+            r_slice = lax.dynamic_slice(buffer.rewards[b, g], (tk,), (td_steps,))
+            d = jnp.maximum(0, jnp.minimum(td_steps, last_t - tk + 1))
 
-        value_target = discounted_rewards + (discount ** td_steps) * bootstrap_value
+            discount_factors = discount ** jnp.arange(td_steps)
+            r_mask = (jnp.arange(td_steps) < d).astype(jnp.float32)
+            discounted_rewards = jnp.sum(r_slice * r_mask * discount_factors)
 
-        return obs, actions, rewards, policies, value_target, valid_mask
+            bootstrap_ok = (tk + td_steps) <= last_t
+            bootstrap = jnp.where(bootstrap_ok, buffer.values[b, g, tk + td_steps], 0.0)
+            z_boot = discounted_rewards + jnp.where(d == td_steps, (discount ** td_steps) * bootstrap, 0.0)
 
-    # 3. vmap the gather logic
+            # Stored z_sampled
+            z_sampled = buffer.values[b, g, tk]
+
+            # Mix
+            z_final = lambda_ * z_sampled + (1.0 - lambda_) * z_boot
+
+            # Mask for early termination
+            valid = tk <= last_t
+            z_final = jnp.where(valid, z_final, 0.0)
+
+            return (i+1, value_array.at[i].set(z_final))
+
+        _, value_targets = lax.fori_loop(
+            0, unroll_steps, compute_value_target,
+            (0, jnp.zeros((unroll_steps,), dtype=jnp.float32))
+        )
+
+        return obs, actions, rewards, policies, value_targets, valid_mask
+
     obs, actions, rewards, policies, value_target, mask = jax.vmap(get_sample)(
         b_idx, g_idx, t_idx, last_t
     )
 
     return SampledBatch(
-        obs=obs,
-        actions=actions,
-        rewards=rewards,
-        policies=policies,
-        value_target=value_target,
-        valid_mask=mask
+        obs=obs,                # (n, obs_dim)
+        actions=actions,        # (n, unroll_steps)
+        rewards=rewards,        # (n, unroll_steps)
+        policies=policies,      # (n, unroll_steps, num_actions)
+        value_target=value_target,  # (n, unroll_steps)
+        valid_mask=mask         # (n, unroll_steps)
     )
