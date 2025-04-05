@@ -56,12 +56,14 @@ def simulate_mcts(
     n_rollouts,       # int, how many MCTS iterations
     p_model, r_model, d_model,  # your nnx.Modules
     rng_key,
-    temperature=0.0001,
-    batch_size=1,
-    hidden_size=128,
-    max_nodes=10000,
-    discount=0.99,
-    action_dim=9,
+    temperature, # 0.1
+    batch_size, # 1
+    hidden_size, # 128
+    max_nodes, #10000
+    discount, #0.99
+    action_dim, #9
+    epsilon,
+    alpha
 ):
     """
     Multi-step MCTS loop, with model calls outside of jit.
@@ -82,7 +84,7 @@ def simulate_mcts(
     s0, v0, p_logits = nnh.infer_root(r_model, p_model, {'obs': games})
     
     # jitted init step
-    tree = bth.init_root(tree, legal_actions, s0, p_logits, rng=rng_key, epsilon=0.25, alpha=0.3)
+    tree = bth.init_root(tree, legal_actions, s0, p_logits, rng=rng_key, epsilon=epsilon, alpha=alpha)
 
     def mcts_rollout_step(i, tree):
         leafs, leaf_hidden_states, actions, _ = bth.single_rollout(tree)
@@ -115,8 +117,7 @@ def check_game_state_masked(game_state, terminated):
     is_terminal, reward = game.check_game_state(game_state)
     return lax.select(terminated == 1, 1, is_terminal), reward
 
-
-def step_round(games, terminated_games, n_rollouts, p_model, r_model, d_model, rng_key, temperature=0.001):
+def step_round(games, terminated_games, n_rollouts, p_model, r_model, d_model, rng_key, temperature):
     
     selected_actions, policy_target, value_target = simulate_mcts_jitted(
         games, n_rollouts, p_model, r_model, d_model,
@@ -130,13 +131,13 @@ def step_round(games, terminated_games, n_rollouts, p_model, r_model, d_model, r
 
 step_round_jitted = jax.jit(step_round, static_argnames=['p_model', 'r_model', 'd_model'])
 
-def simulate_games_batch(batch_size, replay_buffer, n_rollouts, p_model, r_model, d_model, rng_key):
+def simulate_games_batch(batch_size, replay_buffer, n_rollouts, p_model, r_model, d_model, rng_key, temperature):
     games = create_games(batch_size)
     terminated_games = jnp.zeros(batch_size, dtype=jnp.int32)
 
     while jnp.sum(terminated_games) < batch_size:
         temp_games, temp_t_mask = games, terminated_games
-        games, selected_actions, terminated_games, rewards, policy_target, value_target = step_round_jitted(games, terminated_games, n_rollouts, p_model, r_model, d_model, rng_key)
+        games, selected_actions, terminated_games, rewards, policy_target, value_target = step_round_jitted(games, terminated_games, n_rollouts, p_model, r_model, d_model, rng_key, temperature)
 
         replay_buffer = rbh.add_games(replay_buffer, 
                                     obs=temp_games, 
@@ -148,8 +149,17 @@ def simulate_games_batch(batch_size, replay_buffer, n_rollouts, p_model, r_model
         
     return replay_buffer
 
-def play_n_games_batches(n, batch_size, n_rollouts, p_model, r_model, d_model, rng_key):
-    replay_buffer = rbh.create_batched_replay_buffer(batch_size=batch_size, buffer_size=n, max_game_len=12,obs_dim=10,num_actions=9)
+def play_n_games_batches(n, 
+                        batch_size, 
+                        n_rollouts, 
+                        p_model, r_model, d_model, 
+                        rng_key, 
+                        max_game_len, 
+                        obs_dim, 
+                        action_dim,
+                        temperature):
+    
+    replay_buffer = rbh.create_batched_replay_buffer(batch_size=batch_size, buffer_size=n, max_game_len=max_game_len,obs_dim=obs_dim,num_actions=action_dim)
     for _ in range(n):
         replay_buffer = simulate_games_batch(batch_size=batch_size,
                                         replay_buffer=replay_buffer,
@@ -157,6 +167,7 @@ def play_n_games_batches(n, batch_size, n_rollouts, p_model, r_model, d_model, r
                                         p_model=p_model,
                                         r_model=r_model,
                                         d_model=d_model,
-                                        rng_key=rng_key)
+                                        rng_key=rng_key,
+                                        temperature=temperature)
         replay_buffer = rbh.end_games_batch(replay_buffer)
     return replay_buffer
