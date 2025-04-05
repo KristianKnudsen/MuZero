@@ -74,18 +74,21 @@ def reset_tree(tree: TreeData) -> TreeData:
     )
 
 @jax.jit
-def init_root(tree, root_valid_actions, hidden_states, policy_logits, rng, d_noise=True, epsilon=0.25, alpha=0.3):
+def init_root(tree, root_valid_actions, hidden_states, policy_logits, rng, d_noise, epsilon, alpha):
     mask = root_valid_actions.astype(jnp.float32)
     masked_logits = jnp.where(mask == 1, policy_logits, -jnp.inf)
     policy = jax.nn.softmax(masked_logits)
 
-    if d_noise:
+    def add_noise(policy):
         noise = jax.random.dirichlet(rng, alpha * jnp.ones(policy.shape[-1]), shape=(policy.shape[0],))
         noise = noise * mask
         noise = noise / (noise.sum(axis=1, keepdims=True) + 1e-8)
-        policy = (1 - epsilon) * policy + epsilon * noise
-        policy = policy * mask
-        policy = policy / (policy.sum(axis=1, keepdims=True) + 1e-8)
+        noisy = (1 - epsilon) * policy + epsilon * noise
+        noisy = noisy * mask
+        return noisy / (noisy.sum(axis=1, keepdims=True) + 1e-8)
+
+    policy = jax.lax.cond(d_noise, add_noise, lambda p: p, policy)
+
 
     tree = tree._replace(
         parent_idx=tree.parent_idx.at[:, ROOT_INDEX].set(NO_PARENT),
@@ -162,7 +165,7 @@ def _single_rollout_single(tree_single, max_depth=100, c1=1.25, c2=19652):
 # Batched version: we vmap _single_rollout_single over axis=0 of `tree`
 # ---------------------------------------------------------------------
 @jax.jit
-def single_rollout(tree, max_depth=99000, c1=1.25, c2=19652):
+def single_rollout(tree, max_depth, c1, c2):
     """
     Batched single rollout for a batch of trees.
 
@@ -185,7 +188,7 @@ def single_rollout(tree, max_depth=99000, c1=1.25, c2=19652):
     )(tree, max_depth, c1, c2)
 
 @jax.jit
-def _backprop_single(tree_single, node_idx, value, discount, flip=True):
+def _backprop_single(tree_single, node_idx, value, discount, flip):
     """
     Single-tree version of 'backpropagate'.
     `tree_single` has shape (max_nodes, ...) with no batch dimension.
@@ -242,7 +245,7 @@ def _backprop_single(tree_single, node_idx, value, discount, flip=True):
     return new_tree
 
 @jax.jit
-def backpropagate(tree, node_indices, values, discount, flip=True):
+def backpropagate(tree, node_indices, values, discount, flip):
     """
     Batched backprop: we vmap over the batch dimension of 'tree'.
     

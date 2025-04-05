@@ -97,7 +97,7 @@ def sample_batch(
     unroll_steps: int,
     td_steps: int,
     discount: float,
-    lambda_: float = 1.0
+    lambda_: float 
 ) -> SampledBatch:
     batch_size, buffer_size, max_game_len, obs_dim = buffer.observations.shape
     num_actions = buffer.policies.shape[-1]
