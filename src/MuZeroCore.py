@@ -45,7 +45,7 @@ def create_games(batch_size: int) -> jnp.ndarray:
         games = games.at[i].set(state)
     return games
 
-@jax.jit
+#@jax.jit
 def select_action_and_targets(tree: bth.TreeData,
                               rng_key: jnp.ndarray,
                               temperature: float):
@@ -67,14 +67,14 @@ def select_action_and_targets(tree: bth.TreeData,
     root_mask = tree.root_valid_actions                           # (B, A)
 
     # Policy ~ normalized visit counts
-    visit_sum = jnp.sum(root_visits, axis=-1, keepdims=True) + 1e-8
+    visit_sum = jnp.sum(root_visits, axis=-1, keepdims=True) + 1e-32
     policy_target = root_visits / visit_sum                       # (B, A)
 
     # Value ~ sum of root Q-values weighted by policy
     value_target = jnp.sum(root_q_values * policy_target, axis=-1)  # (B,)
 
     # Sample action from visits (logits ~ log(visits)/temperature)
-    logits = jnp.log(root_visits + 1e-8) / (temperature + 1e-8)
+    logits = jnp.log(root_visits + 1e-32) / (temperature + 1e-32)
     logits = jnp.where(root_mask == 1, logits, -jnp.inf)
 
     # Vmap a categorical draw per batch element
@@ -83,7 +83,7 @@ def select_action_and_targets(tree: bth.TreeData,
 
     return selected_actions, policy_target, value_target
 
-def simulate_mcts(
+def simulate_mcts_jitted(
     games: jnp.ndarray,         # (batch_size, state_dim)
     n_rollouts: int,
     models: ModelBundle,
@@ -158,14 +158,17 @@ def simulate_mcts(
     # Repeat MCTS rollouts
     tree = lax.fori_loop(0, n_rollouts, mcts_rollout_step, tree)
 
+    print(tree.children_prior[0][0])
+    print(tree.children_visits[0][0]) # (batch_size, max_nodes, num_actions)
+
     # Final action selection
     rng_key, subkey = jax.random.split(rng_key)
     return select_action_and_targets(tree, subkey, config.temperature)
 
-simulate_mcts_jitted = jax.jit(
-    simulate_mcts,
-    static_argnames=["models", "config"]
-)
+#simulate_mcts_jitted_0 = jax.jit(
+#    simulate_mcts,
+#    static_argnames=["models", "config"]
+#)
 
 def make_move_masked(game_state, action, terminated):
     """

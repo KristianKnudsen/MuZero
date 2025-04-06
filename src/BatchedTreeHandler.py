@@ -57,7 +57,6 @@ def create_tree(batch_size, hidden_size, max_nodes, num_actions) -> TreeData:
         next_node_index=jnp.ones((batch_size,), dtype=jnp.int32)
     )
 
-@jax.jit
 def reset_tree(tree: TreeData) -> TreeData:
     return tree._replace(
         node_visits=jnp.zeros_like(tree.node_visits),
@@ -73,7 +72,6 @@ def reset_tree(tree: TreeData) -> TreeData:
         next_node_index=jnp.ones_like(tree.next_node_index),
     )
 
-@jax.jit
 def init_root(tree, root_valid_actions, hidden_states, policy_logits, rng, d_noise, epsilon, alpha):
     mask = root_valid_actions.astype(jnp.float32)
     masked_logits = jnp.where(mask == 1, policy_logits, -jnp.inf)
@@ -89,7 +87,6 @@ def init_root(tree, root_valid_actions, hidden_states, policy_logits, rng, d_noi
 
     policy = jax.lax.cond(d_noise, add_noise, lambda p: p, policy)
 
-
     tree = tree._replace(
         parent_idx=tree.parent_idx.at[:, ROOT_INDEX].set(NO_PARENT),
         root_valid_actions=root_valid_actions,
@@ -103,7 +100,6 @@ def init_root(tree, root_valid_actions, hidden_states, policy_logits, rng, d_noi
 # Single-tree versions (assume each field has shape (max_nodes, ...) with no batch dimension)
 # ---------------------------------------------------------------------
 
-@jax.jit
 def _ucb_get_child_single(tree_single, node_idx, c1=1.25, c2=19652):
     """
     UCB action selection for a *single tree* (no batch dimension).
@@ -123,9 +119,18 @@ def _ucb_get_child_single(tree_single, node_idx, c1=1.25, c2=19652):
         jnp.sqrt(total_visits + 1e-8) / (1.0 + sa_visits)
         * (c1 + jnp.log((total_visits + c2 + 1.0) / c2 + 1e-8))
     )
-    return jnp.argmax(q_values + exploration)
 
-@jax.jit
+    scores = q_values + exploration
+
+    # Mask out root's illegal moves: those with zero prior at root
+    scores = jax.lax.cond(
+        node_idx == ROOT_INDEX,
+        lambda s: jnp.where(tree_single.children_prior[ROOT_INDEX] == 0.0, -jnp.inf, s),
+        lambda s: s,
+        scores
+    )
+    return jnp.argmax(scores)
+
 def _single_rollout_single(tree_single, max_depth=100, c1=1.25, c2=19652):
     """
     Single-tree rollout: repeatedly calls _ucb_get_child_single until it hits
@@ -164,7 +169,6 @@ def _single_rollout_single(tree_single, max_depth=100, c1=1.25, c2=19652):
 # ---------------------------------------------------------------------
 # Batched version: we vmap _single_rollout_single over axis=0 of `tree`
 # ---------------------------------------------------------------------
-@jax.jit
 def single_rollout(tree, max_depth, c1, c2):
     """
     Batched single rollout for a batch of trees.
@@ -187,7 +191,6 @@ def single_rollout(tree, max_depth, c1, c2):
         in_axes=(0, None, None, None)  
     )(tree, max_depth, c1, c2)
 
-@jax.jit
 def _backprop_single(tree_single, node_idx, value, discount, flip):
     """
     Single-tree version of 'backpropagate'.
@@ -244,7 +247,6 @@ def _backprop_single(tree_single, node_idx, value, discount, flip):
     _, cur_val, new_tree, _ = jax.lax.while_loop(cond_fn, body_fn, (cur_idx, cur_val, tree_single, flip_sign))
     return new_tree
 
-@jax.jit
 def backpropagate(tree, node_indices, values, discount, flip):
     """
     Batched backprop: we vmap over the batch dimension of 'tree'.
@@ -290,7 +292,6 @@ def _add_node_single(tree, parent_idx, action_from_parent, reward, child_hidden_
     return tree, new_node_idx
 
 
-@jax.jit
 def add_node(tree, parents, actions, rewards, child_hidden_states, child_priors):
     """
     Batched add_node.
@@ -307,7 +308,6 @@ def add_node(tree, parents, actions, rewards, child_hidden_states, child_priors)
         tree, parents, actions, rewards, child_hidden_states, child_priors
     )
 
-@jax.jit
 def add_and_backprop(tree, parents, actions, rewards, child_hidden_states, child_priors, values, discount, flip=True):
     """
     Batched combined add-node and backpropagation.

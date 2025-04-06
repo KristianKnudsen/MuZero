@@ -133,9 +133,9 @@ def muzero_loss_fn(models, batch):
     pred_logits = jnp.stack(logits_list[:-1], axis=1)    # (B, K, A)
 
     # Value loss over all steps using valid mask
-    value_loss = jnp.sum(((pred_values - value_target) ** 2) * valid_mask) / (jnp.sum(valid_mask) + 1e-8)
+    value_loss = 100.0 * jnp.sum(((pred_values - value_target) ** 2) * valid_mask) / (jnp.sum(valid_mask) + 1e-8)
 
-    reward_loss = jnp.sum(((pred_rewards - rewards) ** 2) * valid_mask) / (jnp.sum(valid_mask) + 1e-8)
+    reward_loss = 100.0 * jnp.sum(((pred_rewards - rewards) ** 2) * valid_mask) / (jnp.sum(valid_mask) + 1e-8)
 
     policy_loss = optax.softmax_cross_entropy(
         logits=pred_logits,
