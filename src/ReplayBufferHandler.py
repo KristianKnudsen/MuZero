@@ -23,7 +23,7 @@ def create_batched_replay_buffer(batch_size, buffer_size, max_game_len, obs_dim,
         last_game_idx=jnp.full((batch_size,), -1, dtype=jnp.int32),
     )
 
-@jax.jit
+#@jax.jit
 def reset_batched_replay_buffer(buffer: BatchedReplayBuffer) -> BatchedReplayBuffer:
     return buffer._replace(
         observations=jnp.zeros_like(buffer.observations),
@@ -35,7 +35,7 @@ def reset_batched_replay_buffer(buffer: BatchedReplayBuffer) -> BatchedReplayBuf
         last_game_idx=jnp.full_like(buffer.last_game_idx, -1),
     )
 
-@jax.jit
+#jax.jit
 def _add_single_obs(observations, actions, rewards, policies, values,
                      last_move_idx, last_game_idx,
                      obs, action, reward, policy, value, terminated):
@@ -52,7 +52,7 @@ def _add_single_obs(observations, actions, rewards, policies, values,
 
     return observations, actions, rewards, policies, values, last_move_idx
 
-@jax.jit
+#@jax.jit
 def add_games(buffer: BatchedReplayBuffer,
               obs, actions, rewards, policies, values, terminated_masks):
 
@@ -77,7 +77,7 @@ def add_games(buffer: BatchedReplayBuffer,
         last_move_idx=l
     )
 
-@jax.jit
+#@jax.jit
 def end_games_batch(buffer):
     # Should contain additional logic such as saving and handling full buffers etc later.
     return buffer._replace(last_game_idx=buffer.last_game_idx+1)

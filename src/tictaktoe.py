@@ -1,7 +1,7 @@
 import jax
 import jax.numpy as jnp
 
-@jax.jit
+#@jax.jit
 def generate_state() -> jnp.ndarray:
     """
     Create an initial game state as a 1D array of shape (10,):
@@ -12,7 +12,7 @@ def generate_state() -> jnp.ndarray:
     board = jnp.zeros((9,), dtype=jnp.int32)            # empty board
     return jnp.concatenate([turn, board])               # shape (10,)
 
-@jax.jit
+#@jax.jit
 def get_action_mask(state: jnp.ndarray) -> jnp.ndarray:
     """
     Return a mask of shape (9,) where 1 => legal move, 0 => illegal.
@@ -21,7 +21,7 @@ def get_action_mask(state: jnp.ndarray) -> jnp.ndarray:
     board_flat = state[1:]                 # shape (9,)
     return (board_flat == 0).astype(jnp.int32)
 
-@jax.jit
+#@jax.jit
 def action_mask_to_indices(action_mask: jnp.ndarray) -> jnp.ndarray:
     """
     Convert an action mask (shape (9,)) into the valid action indices.
@@ -31,7 +31,7 @@ def action_mask_to_indices(action_mask: jnp.ndarray) -> jnp.ndarray:
     # so we take [0] to get the array of indices.
     return jnp.where(action_mask == 1)[0]
 
-@jax.jit
+#jax.jit
 def make_move(state: jnp.ndarray, action_idx: int) -> jnp.ndarray:
     """
     Place the current player's marker at 'action_idx' (0..8) if legal.
@@ -52,7 +52,7 @@ def make_move(state: jnp.ndarray, action_idx: int) -> jnp.ndarray:
     return jax.lax.select(is_legal, new_state, state)
 
 
-@jax.jit
+#@jax.jit
 def check_game_state(state: jnp.ndarray) -> tuple:
     """
     Check if the game is over (win or draw) and return:

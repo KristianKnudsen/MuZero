@@ -246,7 +246,7 @@ def backpropagate(tree, node_indices, values, discount, flip):
         in_axes=(0, 0, 0, None, None)
     )(tree, node_indices, values, discount, flip)
 
-@jax.jit
+#@jax.jit
 def _add_node_single(tree, parent_idx, action_from_parent, reward, child_hidden_state, child_prior):
     """
     Adds a node to a single tree (no batch index).
