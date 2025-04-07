@@ -20,7 +20,7 @@ def create_batched_replay_buffer(batch_size, buffer_size, max_game_len, obs_dim,
         policies=jnp.zeros((batch_size, buffer_size, max_game_len, num_actions), dtype=jnp.float32),
         values=jnp.zeros((batch_size, buffer_size, max_game_len), dtype=jnp.float32),
         last_move_idx=jnp.full((batch_size, buffer_size), -1, dtype=jnp.int32),
-        last_game_idx=jnp.zeros((batch_size,), dtype=jnp.int32),
+        last_game_idx=jnp.full((batch_size,), -1, dtype=jnp.int32),
     )
 
 @jax.jit
@@ -32,7 +32,7 @@ def reset_batched_replay_buffer(buffer: BatchedReplayBuffer) -> BatchedReplayBuf
         policies=jnp.zeros_like(buffer.policies),
         values=jnp.zeros_like(buffer.values),
         last_move_idx=jnp.full_like(buffer.last_move_idx, -1),
-        last_game_idx=jnp.zeros_like(buffer.last_game_idx)
+        last_game_idx=jnp.full_like(buffer.last_game_idx, -1),
     )
 
 @jax.jit
@@ -143,7 +143,6 @@ def sample_batch(
             # Stored z_sampled
             z_sampled = buffer.values[b, g, tk]
 
-            # Mix
             z_final = lambda_ * z_sampled + (1.0 - lambda_) * z_boot
 
             # Mask for early termination

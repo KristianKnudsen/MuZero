@@ -6,10 +6,6 @@ ROOT_INDEX = 0
 NO_PARENT = -1
 UNVISITED = -1
 
-#--------------------------------------------------------------------
-# A small helper to do partial indexing updates (like .at[...] = ...)
-# plus a batched version if needed.
-#--------------------------------------------------------------------
 def update(key, vals, *indices):
     """
     Single update: key.at[indices].set(vals)
@@ -21,11 +17,6 @@ def update(key, vals, *indices):
 batch_update = jax.vmap(update)
 # Outdated ^
 
-
-#--------------------------------------------------------------------
-# TreeData with a batch dimension
-#   shapes: (batch_size, max_nodes, ...)
-#--------------------------------------------------------------------
 class TreeData(NamedTuple):
     node_visits: jnp.ndarray          # (batch_size, max_nodes)
     parent_idx: jnp.ndarray           # (batch_size, max_nodes)
@@ -40,9 +31,6 @@ class TreeData(NamedTuple):
     next_node_index: jnp.ndarray      # (batch_size,)
 
 def create_tree(batch_size, hidden_size, max_nodes, num_actions) -> TreeData:
-    """
-    Initializes a batch of trees, each with max_nodes capacity.
-    """
     return TreeData(
         node_visits=jnp.zeros((batch_size, max_nodes), dtype=jnp.int32),
         parent_idx=jnp.full((batch_size, max_nodes), NO_PARENT, dtype=jnp.int32),
@@ -94,11 +82,6 @@ def init_root(tree, root_valid_actions, hidden_states, policy_logits, rng, d_noi
         children_prior=tree.children_prior.at[:, ROOT_INDEX].set(policy),
     )
     return tree
-
-
-# ---------------------------------------------------------------------
-# Single-tree versions (assume each field has shape (max_nodes, ...) with no batch dimension)
-# ---------------------------------------------------------------------
 
 def _ucb_get_child_single(tree_single, node_idx, c1=1.25, c2=19652):
     """
@@ -166,9 +149,7 @@ def _single_rollout_single(tree_single, max_depth=100, c1=1.25, c2=19652):
 
     return leaf_node_idx, leaf_hidden_state, action_final, new_expansion
 
-# ---------------------------------------------------------------------
-# Batched version: we vmap _single_rollout_single over axis=0 of `tree`
-# ---------------------------------------------------------------------
+
 def single_rollout(tree, max_depth, c1, c2):
     """
     Batched single rollout for a batch of trees.
@@ -187,7 +168,7 @@ def single_rollout(tree, max_depth, c1, c2):
     # That means for each of the N items in the batch, JAX calls _single_rollout_single
     # with shapes (max_nodes, ...) for node_visits, children_idx, etc.
     return jax.vmap(
-        _single_rollout_single,     # the single-tree function
+        _single_rollout_single,
         in_axes=(0, None, None, None)  
     )(tree, max_depth, c1, c2)
 
@@ -214,13 +195,13 @@ def _backprop_single(tree_single, node_idx, value, discount, flip):
         act = t.action_from_parent[idx]  # shape: ()
 
         old_sa_visits = t.children_visits[par, act]  # shape: ()
-        old_s_visits  = t.node_visits[par]           # shape: ()
-        old_q         = t.children_q_values[par, act]  # ()
-        rew           = t.children_rewards[par, act]    # ()
+        old_s_visits = t.node_visits[par]           # shape: ()
+        old_q = t.children_q_values[par, act]  # ()
+        rew = t.children_rewards[par, act]    # ()
 
         # increment visits
         new_sa_visits = old_sa_visits + 1
-        new_s_visits  = old_s_visits  + 1
+        new_s_visits = old_s_visits  + 1
 
         # compute new Q
         val = rew + discount * (sign * val)    # shape: ()
@@ -228,7 +209,7 @@ def _backprop_single(tree_single, node_idx, value, discount, flip):
 
         # do partial updates with .at[...].set(...)
         updated_children_visits = t.children_visits.at[par, act].set(new_sa_visits)
-        updated_node_visits     = t.node_visits.at[par].set(new_s_visits)
+        updated_node_visits = t.node_visits.at[par].set(new_s_visits)
         updated_children_q_vals = t.children_q_values.at[par, act].set(new_q)
 
         # rebuild the tree with updated arrays

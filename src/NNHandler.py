@@ -4,19 +4,8 @@ from flax import nnx
 from functools import partial
 import optax
 
-"""
-Expected batch:
-batch = {
-    'image': Tensor of shape [batch_size, input_dim],
-    'policy_target': Tensor of shape [batch_size] (int labels),
-    'value_target': Tensor of shape [batch_size] (scalar values)
-}
-"""
-
 class Prediction_nn(nnx.Module):
   def __init__(self, *, rngs: nnx.Rngs, hidden_size, action_dim):
-    # Define a fully connected network with no convolutional layers
-    # Assuming input is already flattened or will be flattened before passing
     self.linear1 = nnx.Linear(hidden_size, 56, rngs=rngs) 
     self.linear2 = nnx.Linear(56, 72, rngs=rngs)
     self.value = nnx.Linear(72, 1, rngs=rngs)
@@ -48,8 +37,6 @@ class Representation_nn(nnx.Module):
   
 class Dynamics_nn(nnx.Module):
   def __init__(self, *, rngs: nnx.Rngs, hidden_size, action_dim):
-    # Define a fully connected network with no convolutional layers
-    # Assuming input is already flattened or will be flattened before passing
     self.linear1 = nnx.Linear(hidden_size+action_dim, 560, rngs=rngs)  
     self.linear2 = nnx.Linear(560, 260, rngs=rngs)
     self.hidden_head = nnx.Linear(260, hidden_size, rngs=rngs)
@@ -92,7 +79,6 @@ def step_hidden_state(g, f, batch, action_dim):
     # g(x) returns (s_k, r_hat)
     s_k, r_hat = g(x)  # s_k: (B, hidden_size), r_hat: (B,)
 
-    # Now pass s_k (not the tuple) to your prediction model
     p_k, v_k = f(s_k)  # p_k: (B, action_dim), v_k: (B,1)
 
     return s_k, r_hat, p_k, v_k
