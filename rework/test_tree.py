@@ -5,29 +5,10 @@ import chex
 import pytest
 
 # Import configurations (NodeExpansionData updated)
-from config import (
-    TreeStructureConfig,
-    SearchConfig,       # Keep if other tests might need it
-    DirichletConfig,
-    PuctConfig,
-    RootData,           # RootData still has mask for reset_tree
-    NodeExpansionData   # Now without mask
-)
+from config import *
 
 # Import tree handler components
-from tree_handler import (
-    create_tree,
-    reset_tree,
-    add_dirichlet_noise,
-    select_best_child,
-    expand_node,        # Import the function to test
-    TreeData,
-    ROOT_INDEX,         # Import constants
-    NO_PARENT,
-    UNVISITED,
-    fdt,                # Import type aliases
-    idt
-)
+from tree_handler import *
 
 # Parameters
 HIDDEN_SIZE = 16
@@ -102,6 +83,48 @@ def dummy_expansion_data() -> NodeExpansionData:
         policy_logits=new_policy_logits,
         value=new_value,
     )
+
+@pytest.fixture
+def backup_config_single_player() -> BackConfig:
+    """Config for backup: single player, discount 0.9"""
+    return BackConfig(discount=jnp.array(0.9, dtype=fdt), two_player_game=False)
+
+@pytest.fixture
+def backup_config_two_player() -> BackConfig:
+    """Config for backup: two player, discount 0.9"""
+    return BackConfig(discount=jnp.array(0.9, dtype=fdt), two_player_game=True)
+
+@pytest.fixture
+def backup_request_data_len3() -> PathData:
+    """Provides a typical BackupRequest for a path of length 3."""
+    # Path: Root(0) -> Node 1 (via action 0) -> Node 2 (via action 1) -> LEAF/Terminal
+    # Path arrays store the *parent* node and the action *taken from it*.
+    path_nodes = jnp.array([0, 1, 2, -1, -1, -1, -1, -1, -1, -1], dtype=idt) # Padded
+    path_actions = jnp.array([0, 1, 0, -1, -1, -1, -1, -1, -1, -1], dtype=idt) # Padded (action 0 from node 2 -> doesn't matter for update)
+    path_length = jnp.array(3, dtype=idt)
+    value_to_backup = jnp.array(0.8, dtype=fdt) # Value from leaf/terminal
+
+    # Ensure arrays have the expected length based on MAX_NODES
+    path_nodes = jnp.pad(path_nodes[:path_length], (0, MAX_NODES - path_length), constant_values=-1)
+    path_actions = jnp.pad(path_actions[:path_length], (0, MAX_NODES - path_length), constant_values=-1)
+
+
+    return PathData(
+        path_nodes=path_nodes,
+        path_actions=path_actions,
+        path_length=path_length,
+        value_to_backup=value_to_backup
+    )
+
+@pytest.fixture
+def tree_for_backup(reset_dummy_tree: TreeData) -> TreeData:
+    """ Provides a tree that has been reset, suitable for backup tests.
+        We might need to manually set some values later if testing rewards.
+    """
+    # For basic tests, the reset tree is okay, Q values are 0/-inf, visits are 0.
+    # Let's ensure the target nodes exist conceptually, even if not expanded.
+    # The backup logic relies on path indices, not expanded state for non-existent nodes.
+    return reset_dummy_tree
 
 # --- Basic Tree Tests ---
 
@@ -400,3 +423,217 @@ def test_expand_node_from_non_root(
 
     expected_q = jnp.zeros(NUM_ACTIONS, dtype=fdt)
     chex.assert_trees_all_close(tree.children_q_values[node2_idx], expected_q)
+
+def test_backup_visits_increment(
+    tree_for_backup: TreeData,
+    backup_request_data_len3: PathData,
+    backup_config_single_player: BackConfig # Config doesn't affect visits
+):
+    """Tests that node_visits and children_visits are incremented correctly."""
+    tree_in = tree_for_backup
+    request = backup_request_data_len3
+    config = backup_config_single_player
+
+    # Get expected path nodes/actions from request
+    path_len = int(request.path_length) # Convert JAX array scalar to Python int
+    nodes_on_path = request.path_nodes[:path_len] # [0, 1, 2]
+    actions_on_path = request.path_actions[:path_len] # [0, 1, 0]
+
+    # --- Act ---
+    tree_out = backup(tree_in, request, config)
+
+    # --- Assert ---
+    # Check visits incremented along the path
+    for i in range(path_len):
+        node_idx = nodes_on_path[i]
+        action_idx = actions_on_path[i]
+        # Check parent node visit count
+        assert tree_out.node_visits[node_idx] == tree_in.node_visits[node_idx] + 1
+        # Check child edge visit count
+        assert tree_out.children_visits[node_idx, action_idx] == tree_in.children_visits[node_idx, action_idx] + 1
+
+    # Check that other visits remain 0 (for nodes/actions not on the path)
+    # Note: This is a simplified check assuming initial visits are 0
+    total_visits_added = path_len
+    assert jnp.sum(tree_out.node_visits) == total_visits_added
+    assert jnp.sum(tree_out.children_visits) == total_visits_added
+
+
+def test_backup_q_values_single_player(
+    tree_for_backup: TreeData,
+    backup_request_data_len3: PathData,
+    backup_config_single_player: BackConfig
+):
+    """Tests Q-value updates for a single-player game (no negation)."""
+    tree_in = tree_for_backup
+    request = backup_request_data_len3
+    config = backup_config_single_player
+    discount = float(config.discount) # Convert for Python math
+    val_init = float(request.value_to_backup) # Convert for Python math
+
+    # --- Expected Q Calculations (Manual) ---
+    # Path: 0 --(a=0)--> 1 --(a=1)--> 2 --(a=0)--> Leaf/Terminal (Val=0.8)
+    # Backup steps (reverse):
+    # 1. Update Q(2, 0): Parent=2, Action=0.
+    #    - n_old=0, q_old=0. reward=0. val_from_child=val_init=0.8
+    #    - propagated_value = 1.0 * val_from_child = 0.8
+    #    - target = r + discount * propagated_value = 0 + 0.9 * 0.8 = 0.72
+    #    - q_new = (0*0 + 0.72) / 1 = 0.72
+    #    - value_to_pass_up = 0.72
+    expected_q_2_0 = 0.72
+    # 2. Update Q(1, 1): Parent=1, Action=1.
+    #    - n_old=0, q_old=0. reward=0. val_from_child=0.72 (passed up)
+    #    - propagated_value = 1.0 * val_from_child = 0.72
+    #    - target = r + discount * propagated_value = 0 + 0.9 * 0.72 = 0.648
+    #    - q_new = (0*0 + 0.648) / 1 = 0.648
+    #    - value_to_pass_up = 0.648
+    expected_q_1_1 = 0.648
+    # 3. Update Q(0, 0): Parent=0, Action=0.
+    #    - n_old=0, q_old=0 (Root node init). reward=0. val_from_child=0.648 (passed up)
+    #    - propagated_value = 1.0 * val_from_child = 0.648
+    #    - target = r + discount * propagated_value = 0 + 0.9 * 0.648 = 0.5832
+    #    - q_new = (0*0 + 0.5832) / 1 = 0.5832
+    #    - value_to_pass_up = 0.5832
+    expected_q_0_0 = 0.5832
+
+    # --- Act ---
+    tree_out = backup(tree_in, request, config)
+
+    # --- Assert ---
+    chex.assert_trees_all_close(tree_out.children_q_values[2, 0], expected_q_2_0, atol=1e-6)
+    chex.assert_trees_all_close(tree_out.children_q_values[1, 1], expected_q_1_1, atol=1e-6)
+    chex.assert_trees_all_close(tree_out.children_q_values[0, 0], expected_q_0_0, atol=1e-6)
+    # Check other Q values on path remain 0 / -inf (they weren't visited)
+    assert tree_out.children_q_values[0, 2] == tree_in.children_q_values[0, 2] # Example check
+
+
+def test_backup_q_values_two_player(
+    tree_for_backup: TreeData,
+    backup_request_data_len3: PathData,
+    backup_config_two_player: BackConfig
+):
+    """Tests Q-value updates for a two-player game (with negation)."""
+    tree_in = tree_for_backup
+    request = backup_request_data_len3
+    config = backup_config_two_player
+    discount = float(config.discount)
+    val_init = float(request.value_to_backup)
+
+    # --- Expected Q Calculations (Manual) ---
+    # Path: 0 --(a=0)--> 1 --(a=1)--> 2 --(a=0)--> Leaf/Terminal (Val=0.8)
+    # Backup steps (reverse):
+    # 1. Update Q(2, 0): Parent=2, Action=0.
+    #    - n_old=0, q_old=0. reward=0. val_from_child=val_init=0.8
+    #    - propagated_value = -1.0 * val_from_child = -0.8
+    #    - target = r + discount * propagated_value = 0 + 0.9 * (-0.8) = -0.72
+    #    - q_new = (-0.72) / 1 = -0.72
+    #    - value_to_pass_up = -0.72
+    expected_q_2_0 = -0.72
+    # 2. Update Q(1, 1): Parent=1, Action=1.
+    #    - n_old=0, q_old=0. reward=0. val_from_child = -0.72 (passed up)
+    #    - propagated_value = -1.0 * val_from_child = 0.72
+    #    - target = r + discount * propagated_value = 0 + 0.9 * 0.72 = 0.648
+    #    - q_new = (0.648) / 1 = 0.648
+    #    - value_to_pass_up = 0.648
+    expected_q_1_1 = 0.648
+    # 3. Update Q(0, 0): Parent=0, Action=0.
+    #    - n_old=0, q_old=0. reward=0. val_from_child = 0.648 (passed up)
+    #    - propagated_value = -1.0 * val_from_child = -0.648
+    #    - target = r + discount * propagated_value = 0 + 0.9 * (-0.648) = -0.5832
+    #    - q_new = (-0.5832) / 1 = -0.5832
+    #    - value_to_pass_up = -0.5832
+    expected_q_0_0 = -0.5832
+
+    # --- Act ---
+    tree_out = backup(tree_in, request, config)
+
+    # --- Assert ---
+    chex.assert_trees_all_close(tree_out.children_q_values[2, 0], expected_q_2_0, atol=1e-6)
+    chex.assert_trees_all_close(tree_out.children_q_values[1, 1], expected_q_1_1, atol=1e-6)
+    chex.assert_trees_all_close(tree_out.children_q_values[0, 0], expected_q_0_0, atol=1e-6)
+
+def test_backup_multiple_simulations(
+    tree_for_backup: TreeData,
+    backup_request_data_len3: PathData, # First simulation
+    backup_config_two_player: BackConfig
+):
+    """Tests averaging of Q-values over multiple backups."""
+    tree1 = tree_for_backup
+    req1 = backup_request_data_len3 # path [0,1,2], actions [0,1,0], value 0.8
+    config = backup_config_two_player
+    discount = float(config.discount)
+
+    # --- First Backup ---
+    tree2 = backup(tree1, req1, config)
+    # Expected from previous test: Q(0,0)=-0.5832, Q(1,1)=0.648, Q(2,0)=-0.72
+    # Visits N(0,0)=1, N(1,1)=1, N(2,0)=1
+
+    # --- Second Backup Data ---
+    # Same path, different value
+    req2 = req1.replace(value_to_backup=jnp.array(-0.4, dtype=fdt)) # value -0.4
+    val_init2 = -0.4
+
+    # --- Expected Q Calcs for Second Backup (targets only) ---
+    # 1. Target Q(2, 0): r=0, val_child=-0.4. prop = -1*(-0.4) = 0.4. target = 0 + 0.9 * 0.4 = 0.36
+    target2_q_2_0 = 0.36
+    # 2. Target Q(1, 1): r=0, val_child=0.36. prop = -1*(0.36) = -0.36. target = 0 + 0.9 * (-0.36) = -0.324
+    target2_q_1_1 = -0.324
+    # 3. Target Q(0, 0): r=0, val_child=-0.324. prop = -1*(-0.324) = 0.324. target = 0 + 0.9 * 0.324 = 0.2916
+    target2_q_0_0 = 0.2916
+
+    # --- Expected Final Q-Values (Averaged) ---
+    # Q_final = (Q_old * N_old + target_new) / (N_old + 1)
+    # Q(2,0)_final = ((-0.72)*1 + 0.36) / 2 = -0.36 / 2 = -0.18
+    # Q(1,1)_final = ((0.648)*1 + (-0.324)) / 2 = 0.324 / 2 = 0.162
+    # Q(0,0)_final = ((-0.5832)*1 + 0.2916) / 2 = -0.2916 / 2 = -0.1458
+    expected_final_q_2_0 = -0.18
+    expected_final_q_1_1 = 0.162
+    expected_final_q_0_0 = -0.1458
+
+    # --- Act (Second Backup) ---
+    tree3 = backup(tree2, req2, config)
+
+    # --- Assert Final State ---
+    # Check visits are now 2 along the path
+    assert tree3.node_visits[0] == 2
+    assert tree3.node_visits[1] == 2
+    assert tree3.node_visits[2] == 2
+    assert tree3.children_visits[0, 0] == 2
+    assert tree3.children_visits[1, 1] == 2
+    assert tree3.children_visits[2, 0] == 2
+
+    # Check final Q values
+    chex.assert_trees_all_close(tree3.children_q_values[2, 0], expected_final_q_2_0, atol=1e-6)
+    chex.assert_trees_all_close(tree3.children_q_values[1, 1], expected_final_q_1_1, atol=1e-6)
+    chex.assert_trees_all_close(tree3.children_q_values[0, 0], expected_final_q_0_0, atol=1e-6)
+
+
+    # test_tree_handler.py
+
+# Add this new test function temporarily
+def test_scan_carry_update(dummy_tree):
+    """Directly tests if lax.scan updates the TreeData carry."""
+    tree_in = dummy_tree
+    assert tree_in.node_visits[0] == 0 # Verify initial state
+
+    def simple_scan_step(carry_tree, x):
+        # Attempt to update node_visits at index 'x'
+        idx_to_update = x
+        updated_visits = carry_tree.node_visits.at[idx_to_update].set(999)
+        # Create a new tree with the updated visits
+        next_tree = carry_tree.replace(node_visits=updated_visits)
+        # Return the updated tree as the carry, no scan output needed
+        return next_tree, None
+
+    # Indices to update (e.g., 0, 1, 2)
+    indices = jnp.array([0, 1, 2], dtype=IDT)
+
+    # Run the scan
+    tree_out, _ = jax.lax.scan(simple_scan_step, tree_in, indices)
+
+    # Check if the updates persisted
+    print("Node visits after scan:", tree_out.node_visits) # Add print for debugging
+    assert tree_out.node_visits[0] == 999
+    assert tree_out.node_visits[1] == 999
+    assert tree_out.node_visits[2] == 999
+    assert tree_out.node_visits[3] == 0 # Check others are unchanged

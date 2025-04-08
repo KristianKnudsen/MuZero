@@ -1,9 +1,17 @@
 from flax import struct
 import jax.numpy as jnp
 import chex 
+import jax
 
 IDT = jnp.int32
 FDT = jnp.float32
+
+idt = IDT
+fdt = FDT
+
+ROOT_INDEX: int = 0
+NO_PARENT: int = -1
+UNVISITED: int = -1
 
 @chex.dataclass(frozen=True)
 class TreeStructureConfig:
@@ -45,3 +53,15 @@ class NodeExpansionData:
     hidden_state: chex.Array      # Shape (hidden_size,) - Network's state prediction
     policy_logits: chex.Array     # Shape (num_actions,) - Network's policy prediction
     value: FDT                    # Shape () - Network's value prediction for the new state
+
+@chex.dataclass(frozen=True)
+class BackConfig:
+    discount: FDT
+    two_player_game: bool
+
+@chex.dataclass(frozen=True)
+class PathData:
+    path_nodes: chex.Array      # Shape=(max_nodes,), dtype=IDT
+    path_actions: chex.Array    # Shape=(max_nodes,), dtype=IDT
+    path_length: IDT            # Scalar int, 0 <= path_length <= max_nodes
+    value_to_backup: FDT        # Scalar float

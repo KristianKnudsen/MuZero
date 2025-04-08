@@ -1,27 +1,11 @@
 import jax
 import jax.numpy as jnp
-from config import (
-    TreeStructureConfig, 
-    SearchConfig, 
-    DirichletConfig, 
-    PuctConfig,
-    RootData,
-    NodeExpansionData,
-    IDT,
-    FDT
-    )
+from jax import lax
+from config import *
 import chex 
-from dataclasses import field
-
-ROOT_INDEX: int = 0
-NO_PARENT: int = -1
-UNVISITED: int = -1
-
-idt = IDT
-fdt = FDT
     
 @chex.dataclass(frozen=True) 
-class TreeData():
+class TreeData:
     """Holds the state of the MCTS tree search."""
     node_visits: chex.Array          # (max_nodes)
     parent_idx: chex.Array           # (max_nodes)
@@ -118,7 +102,7 @@ def add_dirichlet_noise(tree: TreeData, config: DirichletConfig, rng: chex.PRNGK
     alpha_val = jnp.asarray(config.dirichlet_alpha, dtype=fdt) 
     alpha_vec = jnp.full((num_actions,), alpha_val, dtype=fdt)
     
-    noise = jax.random.dirichlet(rng, alpha=alpha_vec, dtype=fdt) #
+    noise = jax.random.dirichlet(rng, alpha=alpha_vec, dtype=fdt)
 
     epsilon_val = jnp.asarray(config.dirichlet_epsilon, dtype=fdt)
 
@@ -251,3 +235,85 @@ def expand_node(tree: TreeData, expansion_data: NodeExpansionData) -> tuple[Tree
 
     return updated_tree, value
 
+def backup(tree: TreeData, request: PathData, config: BackConfig) -> TreeData:
+    max_nodes = tree.node_visits.shape[0]
+
+    def backup_step(carry, step_data):
+        current_tree, value_from_child = carry
+        i, node_idx, action_idx = step_data
+        should_update = (node_idx >= 0)
+
+        # --- Debug Print ---
+        jax.debug.print("➡️ backup_step: i={i}, node={n}, action={a}, should_update={su}, val_in={v_in}",
+                        i=i, n=node_idx, a=action_idx, su=should_update, v_in=value_from_child)
+        # --- End Debug Print ---
+
+        def perform_update(operands):
+            tree_state, val_child, n_idx, a_idx = operands
+
+            # --- Calculations ---
+            flip_multiplier = 1.0 - 2.0 * config.two_player_game
+            propagated_value = flip_multiplier * val_child
+            reward = tree_state.children_rewards[n_idx, a_idx]
+            value_for_q = reward + config.discount * propagated_value
+            q_old = tree_state.children_q_values[n_idx, a_idx]
+            n_old = tree_state.children_visits[n_idx, a_idx]
+            node_visits_old = tree_state.node_visits[n_idx]
+            n_new = n_old + 1
+            node_visits_new = node_visits_old + 1
+            q_new = (q_old * n_old.astype(fdt) + value_for_q) / jnp.maximum(n_new.astype(fdt), 1.0)
+            value_to_pass_up = value_for_q
+            # --- End Calculations ---
+
+            # --- Debug Print ---
+            jax.debug.print("   ✅ perform_update: n_idx={n}, a_idx={a}, n_new={nn}, q_new={qn}, v_out={vo}",
+                            n=n_idx, a=a_idx, nn=n_new, qn=q_new, vo=value_to_pass_up)
+            # --- End Debug Print ---
+
+            # --- Apply updates ---
+            updated_node_visits = tree_state.node_visits.at[n_idx].set(node_visits_new)
+            updated_child_visits = tree_state.children_visits.at[n_idx, a_idx].set(n_new)
+            updated_child_q_values = tree_state.children_q_values.at[n_idx, a_idx].set(q_new)
+            next_tree = tree_state.replace(
+                node_visits=updated_node_visits,
+                children_visits=updated_child_visits,
+                children_q_values=updated_child_q_values,
+            )
+            return next_tree, value_to_pass_up
+
+        def skip_update(operands):
+            tree_state, val_child, n_idx, a_idx = operands
+             # --- Debug Print ---
+            jax.debug.print("   ❌ skip_update: n_idx={n}, a_idx={a}", n=n_idx, a=a_idx)
+             # --- End Debug Print ---
+            return tree_state, val_child
+
+        operands_for_cond = (current_tree, value_from_child, node_idx, action_idx)
+        next_carry = lax.cond(
+            should_update,
+            perform_update,
+            skip_update,
+            operands_for_cond
+        )
+
+        # --- Debug Print ---
+        # Check a value that should definitely change on the first valid update
+        jax.debug.print("   ⬅️ Carry out: val_out={vo}, node_visits[0]={v0}", vo=next_carry[1], v0=next_carry[0].node_visits[0] )
+         # --- End Debug Print ---
+
+        return next_carry, None
+
+    # --- Prepare and run scan ---
+    # (Scan setup remains the same)
+    iteration_indices = jnp.arange(max_nodes)
+    nodes_reversed = jnp.flip(request.path_nodes, axis=0)
+    actions_reversed = jnp.flip(request.path_actions, axis=0)
+    scan_data = (iteration_indices, nodes_reversed, actions_reversed)
+    initial_carry = (tree, request.value_to_backup)
+    (final_tree, _), _ = lax.scan(
+        f=backup_step,
+        init=initial_carry,
+        xs=scan_data,
+        length=max_nodes
+    )
+    return final_tree
