@@ -637,3 +637,130 @@ def test_scan_carry_update(dummy_tree):
     assert tree_out.node_visits[1] == 999
     assert tree_out.node_visits[2] == 999
     assert tree_out.node_visits[3] == 0 # Check others are unchanged
+
+
+TEST_MAX_NODES = 10
+TEST_NUM_ACTIONS = 4 # Make sure this matches your setup
+
+@pytest.fixture
+def simple_path_data_template() -> PathData:
+    """Provides a template for PathData, easy to modify action/value."""
+    return PathData(
+        # Path starts at root, length 1. Padded to MAX_NODES.
+        path_nodes=jnp.array([ROOT_INDEX] + [UNVISITED] * (TEST_MAX_NODES - 1), dtype=idt),
+        # Action will be filled in per test case. Padded.
+        path_actions=jnp.full((TEST_MAX_NODES,), UNVISITED, dtype=idt),
+        path_length=jnp.array(1, dtype=idt),
+        value_to_backup=jnp.array(0.5, dtype=fdt) # Default value
+    )
+
+# --- New Test Function ---
+
+@pytest.mark.parametrize(
+    "backup_config_fixture",
+    ["backup_config_single_player", "backup_config_two_player"]
+)
+@pytest.mark.parametrize(
+    "action1, action2",
+    [(0, 1), (2, 2)] # Test different actions and same action twice
+)
+def test_backup_root_visit_increment_rate(
+    reset_dummy_tree: TreeData, # Tree after root init
+    simple_path_data_template: PathData,
+    action1: int,
+    action2: int,
+    backup_config_fixture: str, # Fixture name as string
+    request # Pytest mechanism to request fixtures by name
+):
+    """
+    Tests if backup correctly increments root visits by exactly 1 per call,
+    specifically checking the first two calls originating from the root.
+    This targets the observed "2 sims for 1 visit" issue.
+    """
+    # --- Get Fixtures ---
+    tree0 = reset_dummy_tree
+    # Request the backup config fixture by its string name
+    backup_config: BackConfig = request.getfixturevalue(backup_config_fixture)
+
+    # Ensure tree max_nodes matches test constant if needed for path padding
+    # (This depends on how simple_path_data_template is created)
+    # assert tree0.max_nodes == TEST_MAX_NODES
+
+    # --- Initial State Checks ---
+    assert tree0.node_visits[ROOT_INDEX] == 0
+    chex.assert_trees_all_close(tree0.children_visits[ROOT_INDEX],
+                                jnp.zeros(TEST_NUM_ACTIONS, dtype=idt))
+    assert jnp.sum(tree0.children_visits[ROOT_INDEX]) == 0
+
+    # --- Simulation 1 ---
+    path_data1 = simple_path_data_template.replace(
+        path_actions=simple_path_data_template.path_actions.at[0].set(action1),
+        value_to_backup=jnp.array(0.5, dtype=fdt) # Example value
+    )
+    tree1 = backup(tree0, path_data1, backup_config)
+
+    # --- Assertions after 1st Backup (Correct Behavior = 1 total visit) ---
+    expected_visits1 = jnp.zeros(TEST_NUM_ACTIONS, dtype=idt).at[action1].set(1)
+    print(f"\nDebug (Sim 1): Action={action1}")
+    print(f"Visits after 1 backup: {tree1.children_visits[ROOT_INDEX]}")
+    print(f"Expected visits after 1: {expected_visits1}")
+
+    # Check the specific action visit
+    chex.assert_trees_all_close(tree1.children_visits[ROOT_INDEX], expected_visits1)
+    # Check the total visits at the root node itself
+    assert tree1.node_visits[ROOT_INDEX] == 1, "Root node visit count should be 1 after first backup"
+    # Check the sum of children visits
+    assert jnp.sum(tree1.children_visits[ROOT_INDEX]) == 1, "Sum of root children visits should be 1 after first backup"
+
+
+    # --- Simulation 2 ---
+    path_data2 = simple_path_data_template.replace(
+        path_actions=simple_path_data_template.path_actions.at[0].set(action2),
+        value_to_backup=jnp.array(-0.2, dtype=fdt) # Different value example
+    )
+    # IMPORTANT: Use the result of the first backup as input for the second
+    tree2 = backup(tree1, path_data2, backup_config)
+
+    # --- Assertions after 2nd Backup (Correct Behavior = 2 total visits) ---
+    expected_visits2 = expected_visits1.at[action2].add(1) # Increment visit for action2
+    print(f"\nDebug (Sim 2): Action={action2}")
+    print(f"Visits after 2 backups: {tree2.children_visits[ROOT_INDEX]}")
+    print(f"Expected visits after 2: {expected_visits2}")
+
+    # Check the specific action visits
+    chex.assert_trees_all_close(tree2.children_visits[ROOT_INDEX], expected_visits2)
+     # Check the total visits at the root node itself
+    assert tree2.node_visits[ROOT_INDEX] == 2, "Root node visit count should be 2 after second backup"
+   # Check the sum of children visits
+    assert jnp.sum(tree2.children_visits[ROOT_INDEX]) == 2, "Sum of root children visits should be 2 after second backup"
+
+def test_backup_with_zero_path_length(
+    reset_dummy_tree: TreeData,            # Fixture from test_tree.py
+    backup_config_single_player: BackConfig # Fixture from test_tree.py
+):
+
+    tree0 = reset_dummy_tree
+    max_nodes_from_tree = tree0.max_nodes # Get size from fixture tree
+
+    # --- Initial State Checks ---
+    assert tree0.node_visits[ROOT_INDEX] == 0
+    assert jnp.sum(tree0.children_visits[ROOT_INDEX]) == 0
+
+    # --- Create PathData with length 0 using keywords ---
+    zero_len_path_data = PathData(
+        path_nodes=jnp.full((max_nodes_from_tree,), UNVISITED, dtype=idt),
+        path_actions=jnp.full((max_nodes_from_tree,), UNVISITED, dtype=idt),
+        path_length=jnp.array(0, dtype=idt), # Explicitly zero length
+        value_to_backup=jnp.array(0.99, dtype=fdt) # Value is irrelevant here
+    )
+
+    # --- Call backup ---
+    tree1 = backup(tree0, zero_len_path_data, backup_config_single_player)
+
+    # --- Assert tree is unchanged ---
+    # Check the whole tree structure for equality (uses default tolerances)
+    chex.assert_trees_all_close(tree1, tree0)
+
+    # Explicitly check root visits again to be certain
+    assert tree1.node_visits[ROOT_INDEX] == 0, "Root node visits should remain 0 for path_length=0"
+    assert jnp.sum(tree1.children_visits[ROOT_INDEX]) == 0, "Sum of root children visits should remain 0 for path_length=0"

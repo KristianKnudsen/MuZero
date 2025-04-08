@@ -41,7 +41,7 @@ class MCTSInput:
     mcts_config: MCTSConfig # Contains dynamic configs like PUCT, Dirichlet, etc.
 
 # --- Helper Functions (_select_leaf, _simulation_step remain the same) ---
-@jax.jit
+#@jax.jit
 def _select_leaf(tree: TreeData, puct_config: PuctConfig) -> tuple[IDT, IDT, chex.Array, chex.Array, IDT]:
     # ... (Implementation is unchanged) ...
     max_nodes = tree.max_nodes
@@ -73,51 +73,106 @@ def _select_leaf(tree: TreeData, puct_config: PuctConfig) -> tuple[IDT, IDT, che
     action_to_expand = select_best_child(tree, leaf_node_idx, puct_config)
     return leaf_node_idx, action_to_expand, final_path_nodes, final_path_actions, final_path_length
 
-@partial(jax.jit, static_argnames=("network_apply_recurrent_fn",))
+#@partial(jax.jit, static_argnames=("network_apply_recurrent_fn",))
 def _simulation_step(
     sim_idx: int,
     loop_carry: tuple[SimulationLoopState, chex.PRNGKey],
     network_apply_recurrent_fn: Callable, # Pass the function directly
     step_config: SimulationStepConfig      # Pass the config bundle
 ) -> tuple[SimulationLoopState, chex.PRNGKey]:
-    # ... (Implementation is unchanged) ...
-    loop_state, key = loop_carry
+    """Performs one MCTS simulation: Select, Expand+Eval, Backup."""
+    loop_state, key = loop_carry # Unpack state and key
     tree = loop_state.tree
+
+    jax.debug.print("0. SimIDX: {}", sim_idx)
+    jax.debug.print("1. visit at the start: {}", tree.children_visits[ROOT_INDEX])    
+
     current_network_state = loop_state.network_state
+
+    # Manage keys for this step
+    # Split key for network call (if needed) and potentially other stochastic parts
     key, net_key = jax.random.split(key)
 
-    leaf_node_idx, action_to_expand, path_nodes, path_actions, path_length = _select_leaf(
+    # --- 1. Selection ---
+    # Determines the path down the tree to an unvisited edge
+    leaf_node_idx, action_to_expand, path_nodes, path_actions, selection_path_length = _select_leaf(
         tree, step_config.puct_config
     )
+    
+    # Note: path_nodes/actions[0...selection_path_length-1] contains the steps *before* reaching leaf_node_idx
+
+    # --- 2. Expansion & Evaluation ---
     leaf_hidden_state = tree.hidden_states[leaf_node_idx]
 
-    # Dummy/Real Network Call (returns output, updated_state)
-    # network_output_rec, updated_network_state = network_apply_recurrent_fn(...)
-    next_hidden_state = jnp.zeros_like(leaf_hidden_state) # Dummy
-    reward_pred = jnp.array(0.0, dtype=FDT)           # Dummy
-    policy_logits = jnp.zeros(tree.num_actions, dtype=FDT)# Dummy
-    value_pred = jnp.array(0.0, dtype=FDT)            # Dummy
-    updated_network_state = current_network_state        # Dummy (pass through)
+    # --- Network Call (Dummy or Real) ---
+    # This call predicts the outcome of taking action_to_expand from leaf_node_idx
+    # network_output_rec, updated_network_state = network_apply_recurrent_fn(
+    #     current_network_state, leaf_hidden_state, action_to_expand, rngs={'dropout': net_key}
+    # )
+    # next_hidden_state = network_output_rec.hidden_state
+    # reward_pred = network_output_rec.reward
+    # policy_logits = network_output_rec.policy_logits
+    # value_pred = network_output_rec.value # Value V(s') of the predicted next state
+    # --- End Network Call ---
 
+    # --- Dummy Network Output (REMOVE LATER) ---
+    next_hidden_state = jnp.zeros_like(leaf_hidden_state) # Dummy next state
+    reward_pred = jnp.array(0.0, dtype=FDT)           # Dummy reward for transition
+    policy_logits = jnp.zeros(tree.num_actions, dtype=FDT)# Dummy policy for next state
+    value_pred = jnp.array(0.0, dtype=FDT)            # Dummy value V(s') for next state
+    updated_network_state = current_network_state        # Dummy network state update (pass through)
+    # --- End Dummy Output ---
+
+    # Prepare data for expanding the new node based on network predictions
     expansion_data = NodeExpansionData(
-        parent_idx=leaf_node_idx, action=action_to_expand, reward=reward_pred,
-        hidden_state=next_hidden_state, policy_logits=policy_logits, value=value_pred
+        parent_idx=leaf_node_idx,           # Node we are expanding from
+        action=action_to_expand,            # Action taken from parent
+        reward=reward_pred,                 # Predicted reward for taking action
+        hidden_state=next_hidden_state,     # Predicted state s' after action
+        policy_logits=policy_logits,        # Predicted policy p' from s'
+        value=value_pred                    # Predicted value v' from s'
     )
+    # Expand the tree, adding the new node. Returns the updated tree
+    # and the predicted value v' of the new node, which is used for backup.
     tree, value_for_backup = expand_node(tree, expansion_data)
 
+    # --- 3. Backup ---
+    # The backup path needs to include the final step taken during this simulation:
+    # from leaf_node_idx via action_to_expand to the newly created node.
+    # We add this final step to the path recorded during selection.
+
+    # Use .at[].set() for JAX-compatible immutable updates
+    backup_path_nodes = path_nodes.at[selection_path_length].set(leaf_node_idx)
+    backup_path_actions = path_actions.at[selection_path_length].set(action_to_expand)
+    # The length of the path used for backup includes this final step
+    backup_path_length = selection_path_length + 1
+
+    jax.debug.print("2. backup path length: {}", backup_path_length)
+
+    # Prepare the data bundle for the backup function
     backup_request = PathData(
-        path_nodes=path_nodes, path_actions=path_actions,
-        path_length=path_length, value_to_backup=value_for_backup
+        path_nodes=backup_path_nodes,         # Nodes including the leaf
+        path_actions=backup_path_actions,     # Actions including the action_to_expand
+        path_length=backup_path_length,       # Length including the final step
+        value_to_backup=value_for_backup      # Value V(s') of the newly expanded node
     )
+
+    # Perform the backup along the path defined in backup_request
+    # This updates Q-values and increments visit counts along the backup path
     tree = backup(tree, backup_request, step_config.backup_config)
 
+    # --- Prepare state for next loop iteration ---
+    # Create the next state bundle, including the updated tree and network state
     next_loop_state = SimulationLoopState(tree=tree, network_state=updated_network_state)
+    jax.debug.print("3. Visit at end: {}", tree.children_visits[ROOT_INDEX])
+
+    # Return the state bundle and the *next* PRNG key for the fori_loop carry
     return (next_loop_state, key)
 
 
 # --- Main MCTS Function ---
 
-@partial(
+"""@partial(
     jax.jit,
     static_argnames=(
         "network_apply_initial_fn",
@@ -126,7 +181,7 @@ def _simulation_step(
         "num_actions",
         "max_nodes"
     )
-)
+)"""
 def run_mcts(
     mcts_input: MCTSInput,
     key: chex.PRNGKey,
