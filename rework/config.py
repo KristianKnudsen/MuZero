@@ -64,9 +64,6 @@ class PathData:
     path_nodes: chex.Array      # Shape=(max_nodes,), dtype=IDT
     path_actions: chex.Array    # Shape=(max_nodes,), dtype=IDT
     path_length: IDT            # Scalar int, 0 <= path_length <= max_nodes
-<<<<<<< HEAD
-    value_to_backup: FDT        # Scalar float
-=======
     value_to_backup: FDT        # Scalar float
 
 @chex.dataclass(frozen=True)
@@ -76,4 +73,3 @@ class BufferConfig:
     obs_dim: int
     # Either onehot encoded or integer
     num_actions: int
->>>>>>> eaa4af4 (asd)
