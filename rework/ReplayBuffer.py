@@ -81,50 +81,56 @@ def create_replay_buffer(config: BufferConfig) -> ReplayBuffer:
 # In ReplayBuffer.py
 
 # REMOVE @jax.jit if you haven't already
-def add_game(buffer: ReplayBuffer, game: GameData) -> ReplayBuffer:
-    """Adds a completed game trajectory to the replay buffer."""
-    chex.assert_rank(game.game_length, 0)
-    game_len = game.game_length
-    max_len = buffer.max_game_len
-    o_dim = buffer.observations.shape[-1] # Get obs_dim from buffer shape
-    n_act = buffer.target_policies.shape[-1] # Get num_actions from buffer shape
+def add_game(buffer: ReplayBuffer, game_with_padding: GameData) -> ReplayBuffer:
+    """
+    Adds a completed game trajectory to the replay buffer.
+    Accepts GameData where arrays might be padded up to max_steps_per_episode.
+    Uses game_with_padding.game_length to slice the valid portion.
+    """
+    # game_length is the *actual* length of the valid data in the padded arrays
+    game_len = game_with_padding.game_length
+    chex.assert_rank(game_len, 0) # Should be scalar array
+    max_buffer_len = buffer.max_game_len # Max length supported by buffer storage
 
-    # Determine where to write
+    # Determine where to write in the buffer
     write_idx = (buffer.last_written_idx + 1) % buffer.buffer_size
 
-    # --- Ensure game_len is clipped (for safety, shouldn't exceed max_len) ---
-    # Use concrete value for slicing limits if possible, or ensure game_len is concrete
-    game_len_clipped = jnp.minimum(game.game_length, max_len).item() # Use .item() if game_length is expected concrete here
+    # Get concrete length for slicing input arrays and determining target length
+    # Use .item() as this function is not JITted
+    game_len_concrete = game_len.item()
 
-    # --- Create Padded Arrays FIRST ---
-    # Create arrays of shape (max_len, ...) filled with padding values
-    obs_padded = jnp.zeros((max_len, o_dim), dtype=FDT)
-    act_padded = jnp.full((max_len,), UNVISITED, dtype=IDT)
-    rew_padded = jnp.zeros((max_len,), dtype=FDT)
-    pol_padded = jnp.zeros((max_len, n_act), dtype=FDT)
-    val_padded = jnp.zeros((max_len,), dtype=FDT)
+    # Determine the length to copy - minimum of actual game length and buffer's max game length
+    len_to_copy = min(game_len_concrete, max_buffer_len)
 
-    # --- Copy Actual Game Data into Padded Arrays ---
-    # Copy data up to the actual (clipped) game length
-    obs_padded = obs_padded.at[:game_len_clipped].set(game.observations[:game_len_clipped])
-    act_padded = act_padded.at[:game_len_clipped].set(game.actions[:game_len_clipped])
-    rew_padded = rew_padded.at[:game_len_clipped].set(game.rewards[:game_len_clipped])
-    pol_padded = pol_padded.at[:game_len_clipped].set(game.root_policies[:game_len_clipped])
-    val_padded = val_padded.at[:game_len_clipped].set(game.root_values[:game_len_clipped])
+    # --- Create Target Padded Arrays for the Buffer Slot ---
+    o_dim = buffer.observations.shape[-1]
+    n_act = buffer.target_policies.shape[-1]
+    obs_buffer_slot = jnp.zeros((max_buffer_len, o_dim), dtype=FDT)
+    act_buffer_slot = jnp.full((max_buffer_len,), UNVISITED, dtype=IDT)
+    rew_buffer_slot = jnp.zeros((max_buffer_len,), dtype=FDT)
+    pol_buffer_slot = jnp.zeros((max_buffer_len, n_act), dtype=FDT)
+    val_buffer_slot = jnp.zeros((max_buffer_len,), dtype=FDT)
+
+    # --- Copy Valid Game Data from Input Arrays into Buffer Slot Arrays ---
+    # Slice the *input* game_with_padding arrays using len_to_copy
+    obs_buffer_slot = obs_buffer_slot.at[:len_to_copy].set(game_with_padding.observations[:len_to_copy])
+    act_buffer_slot = act_buffer_slot.at[:len_to_copy].set(game_with_padding.actions[:len_to_copy])
+    rew_buffer_slot = rew_buffer_slot.at[:len_to_copy].set(game_with_padding.rewards[:len_to_copy])
+    pol_buffer_slot = pol_buffer_slot.at[:len_to_copy].set(game_with_padding.root_policies[:len_to_copy])
+    val_buffer_slot = val_buffer_slot.at[:len_to_copy].set(game_with_padding.root_values[:len_to_copy])
 
     # --- Update buffer ---
-    # Assign the fully constructed padded arrays
-    new_obs = buffer.observations.at[write_idx].set(obs_padded)
-    new_act = buffer.actions.at[write_idx].set(act_padded)
-    new_rew = buffer.rewards.at[write_idx].set(rew_padded)
-    new_pol = buffer.target_policies.at[write_idx].set(pol_padded)
-    new_val = buffer.root_values.at[write_idx].set(val_padded)
-    # last_valid_index is game_len_clipped - 1
-    new_last_valid = buffer.last_valid_index.at[write_idx].set(game_len_clipped - 1)
+    new_obs = buffer.observations.at[write_idx].set(obs_buffer_slot)
+    new_act = buffer.actions.at[write_idx].set(act_buffer_slot)
+    new_rew = buffer.rewards.at[write_idx].set(rew_buffer_slot)
+    new_pol = buffer.target_policies.at[write_idx].set(pol_buffer_slot)
+    new_val = buffer.root_values.at[write_idx].set(val_buffer_slot)
+    # last_valid_index is based on len_to_copy
+    new_last_valid = buffer.last_valid_index.at[write_idx].set(len_to_copy - 1)
 
     # Update buffer metadata
     new_current_size = jnp.minimum(buffer.current_size + 1, buffer.buffer_size)
-    new_last_written_idx = write_idx # Already calculated
+    new_last_written_idx = write_idx
 
     return buffer.replace(
         observations=new_obs,

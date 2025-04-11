@@ -152,7 +152,6 @@ def _simulation_step(
         "max_nodes"
     )
 )
-
 def run_mcts(
     mcts_input: MCTSInput,
     key: chex.PRNGKey,
