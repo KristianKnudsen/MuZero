@@ -43,16 +43,16 @@ class DynamicsNetwork(nn.Module):
     action_embedding_size: int = 16 # Small embedding size
     intermediate_size: int = 64 # Small intermediate size
 
-    # Define action embedding layer in setup for clarity
     def setup(self):
          self.action_embed_layer = nn.Embed(
-             num_classes=self.num_actions,
+             num_embeddings=self.num_actions, # Corrected keyword
              features=self.action_embedding_size,
              name="g_action_embed"
          )
 
     @nn.compact
     def __call__(self, hidden_state: chex.Array, action: chex.Array) -> Tuple[chex.Array, chex.Array]:
+        # Ensure action is integer type for embedding lookup
         action_embed = self.action_embed_layer(action.astype(jnp.int32))
 
         x = jnp.concatenate([hidden_state, action_embed], axis=-1)
@@ -63,7 +63,7 @@ class DynamicsNetwork(nn.Module):
 
         next_hidden_state = nn.Dense(features=self.hidden_size, name="g_dense_state_final")(intermediate_features)
         reward = nn.Dense(features=1, name="g_reward_head")(intermediate_features)
-        reward = jnp.squeeze(reward, axis=-1) # Ensure scalar shape ()
+        reward = jnp.squeeze(reward, axis=-1) # Ensure scalar shape () for unbatched case
 
         return reward, next_hidden_state
 
@@ -84,7 +84,7 @@ class PredictionNetwork(nn.Module):
         # Value head (Scalar)
         value = nn.Dense(features=1, name="f_value_head")(x)
         value = nn.tanh(value) # Bound value estimate to [-1, 1]
-        value = jnp.squeeze(value, axis=-1) # Ensure scalar shape ()
+        value = jnp.squeeze(value, axis=-1) # Ensure scalar shape () for unbatched case
 
         return policy_logits, value
 
@@ -94,13 +94,11 @@ class MuZeroNetwork(nn.Module):
     hidden_size: int
     num_actions: int
     action_embedding_size: int = 16 # Small
-    # Using simplified intermediate sizes from sub-modules
     representation_intermediate_size: int = 64
     dynamics_intermediate_size: int = 64
     prediction_intermediate_size: int = 64
 
     def setup(self):
-        # Instantiate the sub-networks
         self.representation_net = RepresentationNetwork(
             hidden_size=self.hidden_size,
             intermediate_size=self.representation_intermediate_size,
@@ -121,10 +119,6 @@ class MuZeroNetwork(nn.Module):
 
     def initial_inference(self, observation: chex.Array) -> NetworkOutputInitial:
         """Representation + Prediction: h(o) -> s0, f(s0) -> p0, v0."""
-        # Ensure observation has batch dimension if needed, or handle inside representation
-        # if observation.ndim == 1:
-        #     observation = jnp.expand_dims(observation, axis=0) # Example handling
-
         hidden_state = self.representation_net(observation)
         policy_logits, value = self.prediction_net(hidden_state)
         return NetworkOutputInitial(
@@ -164,8 +158,8 @@ def init_network(
         prediction_intermediate_size=pred_inter_size
     )
     # Initialize using initial_inference, provide PRNG key and dummy input
-    # variables is a dict usually containing {'params': ..., 'batch_stats': ...}
+    # This will only create params for representation and prediction initially.
     variables = network.init({'params': key}, dummy_observation, method=network.initial_inference)
-    print("Network Initialized. Variable structure:")
+    print("\nNetwork Initialized (via initial_inference only). Variable structure:")
     print(jax.tree_util.tree_map(lambda x: (x.shape, x.dtype), variables))
     return network, variables # Return instance and initialized variables
