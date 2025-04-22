@@ -106,7 +106,7 @@ def _simulation_step(
 
     rngs_dict = {'dropout': step_key}
     network_output_rec, updated_network_variables = network_apply_recurrent_fn(
-         current_network_variables, leaf_hidden_state, action_to_expand, rngs=rngs_dict
+        current_network_variables, leaf_hidden_state, action_to_expand, rngs_dict
     )
     next_hidden_state = network_output_rec.hidden_state
     reward_pred = network_output_rec.reward.astype(FDT)
@@ -172,9 +172,11 @@ def run_mcts(
 
     # --- 1. Initial Inference ---
     rngs_init_dict = {'dropout': init_key}
+
     network_output_init, updated_network_variables_after_init = network_apply_initial_fn(
-        initial_network_variables, root_observation, rngs=rngs_init_dict
+        initial_network_variables, root_observation, rngs_init_dict
     )
+
     hidden_state_root = network_output_init.hidden_state
     policy_logits_root = network_output_init.policy_logits
     value_root = network_output_init.value.astype(FDT)

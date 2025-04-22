@@ -257,10 +257,7 @@ def sample(
         valid_mask=valid_mask
     )
 
-    # TODO: Handle case where buffer.current_size == 0 if necessary (return dummy batch?)
-
     return training_batch, key # Return key if stateful sampling needed later
-
 
 # --- Helper for Sampling (Applied per batch element via vmap) ---
 

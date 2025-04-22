@@ -6,7 +6,8 @@ import jax.numpy as jnp
 import chex
 from typing import Tuple, Optional
 
-from config import *
+# Assuming config.py is in the path and defines: IDT, FDT
+from config import IDT, FDT
 
 @chex.dataclass(frozen=True)
 class NetworkOutputInitial:
@@ -44,26 +45,36 @@ class DynamicsNetwork(nn.Module):
     intermediate_size: int = 64 # Small intermediate size
 
     def setup(self):
+         # Use nn.Embed for action embeddings
          self.action_embed_layer = nn.Embed(
-             num_embeddings=self.num_actions, # Corrected keyword
+             num_embeddings=self.num_actions,
              features=self.action_embedding_size,
              name="g_action_embed"
+             # embedding_init default is lecun_normal - usually fine
          )
 
     @nn.compact
     def __call__(self, hidden_state: chex.Array, action: chex.Array) -> Tuple[chex.Array, chex.Array]:
         # Ensure action is integer type for embedding lookup
+        # Assuming action might be float if it comes from certain envs/sampling,
+        # but embedding lookup requires int.
         action_embed = self.action_embed_layer(action.astype(jnp.int32))
 
+        # Concatenate hidden state and action embedding
         x = jnp.concatenate([hidden_state, action_embed], axis=-1)
 
+        # Pass through Dense layers
         x = nn.Dense(features=self.intermediate_size, name="g_dense_1")(x)
         x = nn.relu(x)
-        intermediate_features = x
+        intermediate_features = x # Reuse features for both heads
 
-        next_hidden_state = nn.Dense(features=self.hidden_size, name="g_dense_state_final")(intermediate_features)
+        # Reward head (predicts scalar reward)
+        # Ensure the reward prediction layer doesn't conflict with state layer names
         reward = nn.Dense(features=1, name="g_reward_head")(intermediate_features)
         reward = jnp.squeeze(reward, axis=-1) # Ensure scalar shape () for unbatched case
+
+        # Next hidden state head
+        next_hidden_state = nn.Dense(features=self.hidden_size, name="g_dense_state_final")(intermediate_features)
 
         return reward, next_hidden_state
 
@@ -83,7 +94,7 @@ class PredictionNetwork(nn.Module):
 
         # Value head (Scalar)
         value = nn.Dense(features=1, name="f_value_head")(x)
-        value = nn.tanh(value) # Bound value estimate to [-1, 1]
+        # value = nn.tanh(value) # Bound value estimate to [-1, 1] - common practice
         value = jnp.squeeze(value, axis=-1) # Ensure scalar shape () for unbatched case
 
         return policy_logits, value
@@ -138,17 +149,43 @@ class MuZeroNetwork(nn.Module):
             value=value
         )
 
+    # --- Combined Initialization Method (Alternative 1) ---
+    def initialize_all(self, dummy_observation: chex.Array, dummy_action: chex.Array):
+        """
+        Executes all network paths necessary to initialize all parameters.
+        The actual return values are ignored during `init`.
+        Requires dummy observation and action with correct dtypes.
+        """
+        # Path 1: Representation -> Prediction (like initial_inference)
+        # This creates Representation and Prediction parameters
+        hidden_state = self.representation_net(dummy_observation)
+        _ = self.prediction_net(hidden_state) # Call prediction
+
+        # Path 2: Dynamics -> Prediction (like recurrent_inference)
+        # Need a hidden state of the correct *shape* and *dtype* from Path 1
+        # Create a zero-filled state matching the output of representation_net
+        dummy_hidden_state = jnp.zeros_like(hidden_state)
+        # This ensures Dynamics parameters (like embedding) are created
+        _, next_hidden_state = self.dynamics_net(dummy_hidden_state, dummy_action)
+        # This call to prediction_net is technically redundant for init,
+        # but ensures the full recurrent path is traced if needed.
+        _ = self.prediction_net(next_hidden_state)
+
+        # Return a dummy value - it is ignored by network.init anyway
+        return 0.0
+
+# --- Simplified Initialization Function (Using Alternative 1) ---
 def init_network(
     key: chex.PRNGKey,
     hidden_size: int,
     num_actions: int,
-    dummy_observation: chex.Array, # Need dummy input for shape inference
+    dummy_observation: chex.Array, # Need dummy input for shape/dtype inference
     action_embedding_size: int = 16,
     rep_inter_size: int = 64,
     dyn_inter_size: int = 64,
     pred_inter_size: int = 64,
-) -> Tuple[MuZeroNetwork, dict]: # Return instance and variables (params dict)
-    """Initializes the MuZeroNetwork."""
+) -> Tuple[MuZeroNetwork, chex.ArrayTree]: # Return instance and full variables dict
+    """Initializes the MuZeroNetwork using the combined initialize_all method."""
     network = MuZeroNetwork(
         hidden_size=hidden_size,
         num_actions=num_actions,
@@ -157,9 +194,29 @@ def init_network(
         dynamics_intermediate_size=dyn_inter_size,
         prediction_intermediate_size=pred_inter_size
     )
-    # Initialize using initial_inference, provide PRNG key and dummy input
-    # This will only create params for representation and prediction initially.
-    variables = network.init({'params': key}, dummy_observation, method=network.initial_inference)
-    print("\nNetwork Initialized (via initial_inference only). Variable structure:")
+
+    # Provide RNGs for all collections needed by init (params, dropout)
+    # You might need other RNG streams if using layers like nn.Dropout during init
+    rng_keys = {'params': key, 'dropout': jax.random.PRNGKey(0)} # Use separate key if needed
+
+    # Create a dummy action needed by initialize_all
+    # Ensure dtype matches what DynamicsNetwork expects (int for embedding)
+    dummy_action = jnp.array(0, dtype=IDT)
+
+    # Call init ONCE using the initialize_all method
+    variables = network.init(
+        rng_keys,              # RNGs dictionary
+        dummy_observation,     # First positional arg for initialize_all
+        dummy_action,          # Second positional arg for initialize_all
+        method=network.initialize_all # Target the new method
+    )
+
+    print("\nNetwork Initialized (via initialize_all). Final Variable structure:")
+    # Print the structure of the *entire* variables dictionary returned by init
+    # This might include 'params', 'batch_stats', etc. if those layers were used.
     print(jax.tree_util.tree_map(lambda x: (x.shape, x.dtype), variables))
-    return network, variables # Return instance and initialized variables
+
+    # Return the network instance and the full variables dictionary
+    return network, variables
+
+# --- END OF FILE nn_handler.py ---

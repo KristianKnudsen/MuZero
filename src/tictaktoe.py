@@ -1,7 +1,10 @@
 import jax
 import jax.numpy as jnp
 
-#@jax.jit
+STATE_DIM = 10 # turn (1) + board (9)
+ACTION_DIM = 9 # 9 possible moves
+
+@jax.jit
 def generate_state() -> jnp.ndarray:
     """
     Create an initial game state as a 1D array of shape (10,):
@@ -12,7 +15,7 @@ def generate_state() -> jnp.ndarray:
     board = jnp.zeros((9,), dtype=jnp.int32)            # empty board
     return jnp.concatenate([turn, board])               # shape (10,)
 
-#@jax.jit
+@jax.jit
 def get_action_mask(state: jnp.ndarray) -> jnp.ndarray:
     """
     Return a mask of shape (9,) where 1 => legal move, 0 => illegal.
@@ -21,17 +24,17 @@ def get_action_mask(state: jnp.ndarray) -> jnp.ndarray:
     board_flat = state[1:]                 # shape (9,)
     return (board_flat == 0).astype(jnp.int32)
 
-#@jax.jit
+@jax.jit
 def action_mask_to_indices(action_mask: jnp.ndarray) -> jnp.ndarray:
     """
     Convert an action mask (shape (9,)) into the valid action indices.
     Returns a 1D array of shape (N,) containing the legal move indices.
     """
-    # jnp.where(condition) returns a tuple (indices,) 
+    # jnp.where(condition) returns a tuple (indices,)
     # so we take [0] to get the array of indices.
     return jnp.where(action_mask == 1)[0]
 
-#jax.jit
+@jax.jit
 def make_move(state: jnp.ndarray, action_idx: int) -> jnp.ndarray:
     """
     Place the current player's marker at 'action_idx' (0..8) if legal.
@@ -49,43 +52,45 @@ def make_move(state: jnp.ndarray, action_idx: int) -> jnp.ndarray:
     new_state = jnp.concatenate([jnp.array([new_turn], dtype=jnp.int32), new_board_flat])
 
     # If illegal, return original state
+    # Use lax.select for conditional logic compatible with JIT
     return jax.lax.select(is_legal, new_state, state)
 
 
-#@jax.jit
-def check_game_state(state: jnp.ndarray) -> tuple:
+@jax.jit
+def check_game_state(state: jnp.ndarray) -> tuple[jnp.ndarray, jnp.ndarray]:
     """
     Check if the game is over (win or draw) and return:
-        (is_terminal, reward)
-    where reward = +1 if Player 1 wins, -1 if Player 2 wins, else 0.
+        (is_terminal, reward) -> Both are int32 scalars
+    where reward = +1 if Player 1 wins, -1 if Player 2 wins, 0 otherwise.
     """
     board_flat = state[1:]             # shape (9,)
     board_2d = board_flat.reshape((3, 3))
+    current_player = state[0] # Player whose turn it *was* (before potential move)
 
-    # Row/column sums
-    row_sums = jnp.sum(board_2d, axis=1)   # shape (3,)
-    col_sums = jnp.sum(board_2d, axis=0)   # shape (3,)
+    # Check win conditions
+    row_sums = jnp.sum(board_2d, axis=1)
+    col_sums = jnp.sum(board_2d, axis=0)
+    diag1_sum = jnp.trace(board_2d)
+    diag2_sum = jnp.trace(jnp.fliplr(board_2d))
 
-    # Diagonals
-    diag_sum      = jnp.sum(jnp.diag(board_2d))
-    anti_diag_sum = jnp.sum(jnp.diag(jnp.fliplr(board_2d)))
+    p1_won = jnp.any(row_sums == 3) | jnp.any(col_sums == 3) | (diag1_sum == 3) | (diag2_sum == 3)
+    p2_won = jnp.any(row_sums == -3) | jnp.any(col_sums == -3) | (diag1_sum == -3) | (diag2_sum == -3)
 
-    # Player 1 (X) wins if sum == +3
-    p1_win = ((row_sums == 3).any() |
-                (col_sums == 3).any() |
-                (diag_sum == 3) |
-                (anti_diag_sum == 3))
+    # Check draw condition (board full AND no one won)
+    board_full = jnp.all(board_flat != 0)
+    is_draw = board_full & ~p1_won & ~p2_won
 
-    # Player 2 (O) wins if sum == -3
-    p2_win = ((row_sums == -3).any() |
-                (col_sums == -3).any() |
-                (diag_sum == -3) |
-                (anti_diag_sum == -3))
+    # Determine if the game is terminal
+    is_terminal = (p1_won | p2_won | is_draw).astype(jnp.int32)
 
-    is_draw = jnp.all(board_flat != 0)
-
-    is_terminal = (p1_win | p2_win | is_draw).astype(jnp.int32)
-    reward = jnp.where(p1_win | p2_win, 1, 0).astype(jnp.int32)
+    # Determine reward: +1 for P1 win, -1 for P2 win, 0 otherwise
+    # Note: MuZero often uses rewards from the perspective of the *current player*
+    # during the game. Here, we return a final outcome reward (+1/-1/0).
+    # If using player-specific rewards during the game, the logic would need adjustment.
+    reward = jnp.select(
+        [p1_won, p2_won, True], # Conditions
+        [1, -1, 0]              # Corresponding values
+    ).astype(jnp.int32)
 
     return is_terminal, reward
 
@@ -101,7 +106,7 @@ def get_legal_moves_python(state) -> list:
     mask = get_action_mask(state)
     # Convert to a 1D numpy array of valid indices
     valid_indices = jnp.where(mask == 1)[0]
-    return list(map(int, valid_indices))
+    return list(map(int, valid_indices)) # Convert JAX array elements to Python ints
 
 def print_board(state: jnp.ndarray):
     """
@@ -110,7 +115,9 @@ def print_board(state: jnp.ndarray):
     """
     board_flat = state[1:]
     board_2d = board_flat.reshape((3, 3))
+    turn = state[0]
 
+    print(f"Turn: {'X (1)' if turn == 1 else 'O (-1)'}")
     print("  0 1 2")
     print(" -------")
     for i in range(3):
@@ -122,7 +129,6 @@ def print_board(state: jnp.ndarray):
             elif val == -1:
                 row_chars.append("O")
             else:
-                row_chars.append(" ")
+                row_chars.append(".") # Use '.' for empty
         print(f"{i}| {row_chars[0]} {row_chars[1]} {row_chars[2]} |")
     print(" -------")
-

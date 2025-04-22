@@ -238,6 +238,7 @@ def expand_node(tree: TreeData, expansion_data: NodeExpansionData) -> tuple[Tree
 @jax.jit
 def backup(tree: TreeData, request: PathData, config: BackConfig) -> TreeData:
     max_nodes = tree.node_visits.shape[0]
+    #jax.debug.print("Backup Config: {}", config)
 
     def backup_step(carry, step_data):
         current_tree, value_from_child = carry
