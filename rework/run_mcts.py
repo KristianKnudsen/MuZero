@@ -42,7 +42,7 @@ class MCTSInput:
 NetworkApplyFn = Callable[..., Tuple[chex.ArrayTree, chex.ArrayTree]] # Returns (NetworkOutput, updated_vars)
 
 # --- Helper Functions ---
-#@jax.jit
+@jax.jit
 def _select_leaf(tree: TreeData, puct_config: PuctConfig) -> tuple[IDT, IDT, chex.Array, chex.Array, IDT]:
     # ... (Implementation is unchanged) ...
     max_nodes = tree.max_nodes

@@ -25,7 +25,7 @@ PRED_INTER_SIZE = 64
 
 # MCTS Config0
 
-NUM_SIMULATIONS = 80 # Use the same simulation count as training for fair comparison
+NUM_SIMULATIONS = 20 # Use the same simulation count as training for fair comparison
 C_PUCT = 1.0
 C1 = 1.0
 C2 = 1965   
@@ -242,4 +242,4 @@ if __name__ == "__main__":
         # We just need the network *instance* to call apply methods.
 
         # 3. Start Game
-        play_game(agent_params, network, human_player=env.PLAYER_O) # You can change to PLAYER_O
+        play_game(agent_params, network, human_player=env.PLAYER_X) # You can change to PLAYER_O

@@ -19,7 +19,7 @@ import training # <<< Import the training module
 # --- 1. Configuration ---
 
 # Buffer Config
-BUFFER_SIZE = 2000 # Increase buffer size for actual training
+BUFFER_SIZE = 2500 # Increase buffer size for actual training
 MAX_GAME_LEN_BUFFER = env.MAX_STEPS_IN_GAME + 1
 buffer_config = ReplayBuffer.BufferConfig(
     buffer_size=BUFFER_SIZE,
@@ -36,7 +36,7 @@ DYN_INTER_SIZE = 64
 PRED_INTER_SIZE = 64
 
 # MCTS Config
-NUM_SIMULATIONS = 80 # Maybe more simulations for better policy
+NUM_SIMULATIONS = 20 # Maybe more simulations for better policy
 C_PUCT = 1.0
 C1 = 1.0
 C2 = 19652.0
@@ -80,10 +80,10 @@ runner_config = run_game.EpisodeRunnerConfig(
 )
 
 # --- Training Hyperparameters --- <<< NEW SECTION
-NUM_TRAINING_STEPS = 5000
-BATCH_SIZE = 64
+NUM_TRAINING_STEPS = 100000
+BATCH_SIZE = 16
 LEARNING_RATE = 1e-3 # Starting learning rate
-LOG_FREQ = 100 # How often to print loss
+LOG_FREQ = 32 # How often to print loss
 
 # --- 2. Initialization ---
 
@@ -166,52 +166,52 @@ for step in range(NUM_TRAINING_STEPS):
     )
 
     # --- Sampling & Training ---
-    if replay_buffer.current_size >= BATCH_SIZE:
-        key, sample_key, train_step_key = jax.random.split(key, 3)
-
-        # Sample batch
-        sampled_batch, _ = ReplayBuffer.sample(
-            buffer=replay_buffer,
-            key=sample_key,
-            batch_size=BATCH_SIZE,
-            unroll_steps=K_UNROLL_STEPS,
-            n_step=N_STEP_RETURN,
-            discount=DISCOUNT
-        )
-
-        # Perform training step
-        # Pass only params to train_step, as opt_state is based on params
-        # The loss function internally uses the 'params' from the variable dict
-        current_params = current_variables['params']
-        new_params, new_opt_state, loss_value, loss_info, key = training.train_step(
-            params=current_params,
-            opt_state=opt_state,
-            batch=sampled_batch,
-            network=network, # Static network instance
-            key=train_step_key,
-            optimizer=optimizer # Static optimizer instance
-        )
-
-        # Update state
-        # Create new variables dict with updated params (assuming no other state like batch_stats)
-        current_variables = {'params': new_params}
-        opt_state = new_opt_state
-
-        # Logging
+    if replay_buffer.current_size >= BATCH_SIZE+(BUFFER_SIZE//10):
         if step % LOG_FREQ == 0:
+            key, sample_key, train_step_key = jax.random.split(key, 3)
+
+            # Sample batch
+            sampled_batch, _ = ReplayBuffer.sample(
+                buffer=replay_buffer,
+                key=sample_key,
+                batch_size=BATCH_SIZE,
+                unroll_steps=K_UNROLL_STEPS,
+                n_step=N_STEP_RETURN,
+                discount=DISCOUNT
+            )
+
+            # Perform training step
+            # Pass only params to train_step, as opt_state is based on params
+            # The loss function internally uses the 'params' from the variable dict
+            current_params = current_variables['params']
+            new_params, new_opt_state, loss_value, loss_info, key = training.train_step(
+                params=current_params,
+                opt_state=opt_state,
+                batch=sampled_batch,
+                network=network, # Static network instance
+                key=train_step_key,
+                optimizer=optimizer # Static optimizer instance
+            )
+
+            # Update state
+            # Create new variables dict with updated params (assuming no other state like batch_stats)
+            current_variables = {'params': new_params}
+            opt_state = new_opt_state
+
+            # Logging
             end_time = time.time()
             steps_per_sec = LOG_FREQ / (end_time - start_time)
             print(f"Step: {step}, "
-                  f"Buffer Size: {replay_buffer.current_size.item()}, "
-                  f"Total Loss: {loss_info['total_loss']:.4f}, "
-                  f"Policy: {loss_info['policy_loss']:.4f}, "
-                  f"Value: {loss_info['value_loss']:.4f}, "
-                  f"Reward: {loss_info['reward_loss']:.4f}, "
-                  f"Steps/sec: {steps_per_sec:.2f}")
+                    f"Buffer Size: {replay_buffer.current_size.item()}, "
+                    f"Total Loss: {loss_info['total_loss']:.4f}, "
+                    f"Policy: {loss_info['policy_loss']:.4f}, "
+                    f"Value: {loss_info['value_loss']:.4f}, "
+                    f"Reward: {loss_info['reward_loss']:.4f}, "
+                    f"Steps/sec: {steps_per_sec:.2f}")
             start_time = time.time() # Reset timer
 
-    elif step % LOG_FREQ == 0: # Log even if not training yet
-         print(f"Step: {step}, Buffer Size: {replay_buffer.current_size.item()} (filling buffer...)")
+        elif step % LOG_FREQ == 0: # Log even if not training yet
+            print(f"Step: {step}, Buffer Size: {replay_buffer.current_size.item()} (filling buffer...)")
 
 
 print("\n--- Training Finished ---")

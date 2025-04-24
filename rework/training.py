@@ -200,10 +200,10 @@ def compute_loss(
     # --- 4. Combine Losses (Add Weight Regularization if desired later) ---
     # Simple sum for now, can add weights (e.g., value_loss_weight)
     policy_loss_weight = 1.0
-    value_loss_weight = 100.0 # <<< Start with a lower weight
-    reward_loss_weight = 100.0 # <<< Start with a lower weight (maybe even lower/zero for TTT)
+    value_loss_weight = 1.0 # <<< Start with a lower weight
+    reward_loss_weight = 1.0 # <<< Start with a lower weight (maybe even lower/zero for TTT)
 
-    total_loss = value_loss_weight * value_loss + reward_loss_weight * reward_loss# (policy_loss_weight * policy_loss + value_loss_weight * value_loss# reward_loss_weight * reward_loss)
+    total_loss = policy_loss_weight * policy_loss + value_loss_weight * value_loss + reward_loss_weight * reward_loss
 
     loss_info = {
         'total_loss': total_loss,

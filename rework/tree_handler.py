@@ -163,10 +163,7 @@ def expand_node(tree: TreeData, expansion_data: NodeExpansionData) -> tuple[Tree
             - valid_actions_mask: Mask of valid actions from the new node.
 
     Returns:
-        A tuple containing:
-            - updated_tree: The modified TreeData structure.
-            - value: The predicted value (scalar float) of the newly expanded node,
-                     used for backup.
+        A tuple containing:jax.jit
     """
     parent_idx = expansion_data.parent_idx
     action = expansion_data.action
@@ -234,6 +231,9 @@ def expand_node(tree: TreeData, expansion_data: NodeExpansionData) -> tuple[Tree
     )
 
     return updated_tree, value
+
+# In tree_handler.py
+# In tree_handler.py
 
 @jax.jit
 def backup(tree: TreeData, request: PathData, config: BackConfig) -> TreeData:

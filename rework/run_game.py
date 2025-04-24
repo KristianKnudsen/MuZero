@@ -18,6 +18,8 @@ from ReplayBuffer import ReplayBuffer, GameData, add_game, BufferConfig # Use th
 # Import MCTS components
 from run_mcts import MCTSInput, MCTSConfig, run_mcts, NetworkApplyFn
 
+from jax.experimental.checkify import JaxRuntimeError # Add 
+
 # Define a type hint for environment state (can be complex, e.g., custom TTTState)
 EnvState = Any
 # Define type hints for env functions (adjust based on your env)
@@ -148,7 +150,7 @@ def run_episode_and_store(
         )
 
         # Call the JITted run_mcts
-        policy_probs, final_tree, final_network_variables = run_mcts(
+        mcts_results = run_mcts(
             mcts_input=mcts_input,
             key=mcts_key,
             network_apply_initial_fn=network_apply_initial_fn,
@@ -157,6 +159,10 @@ def run_episode_and_store(
             num_actions=A,
             max_nodes=N
         )
+
+        policy_probs, final_tree, final_network_variables = mcts_results
+
+
         current_network_variables = final_network_variables # Update network state
 
         # --- 3. Store MCTS results (policy pi_t, value v_t) ---
