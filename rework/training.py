@@ -151,6 +151,9 @@ def compute_loss(
     target_policies = batch.target_policies_traj # pi_0 to pi_{K-1} (Shape: B, K, A)
     target_values = batch.target_values_traj     # z_0 to z_{K-1} (Shape: B, K)
     target_rewards = batch.target_rewards_traj   # r_1 to r_K (Shape: B, K) - Immediate rewards
+
+    # jax.debug.print('t_r {tr}', tr=target_rewards)
+
     valid_mask = batch.valid_mask                # Mask for steps 0 to K-1 (Shape: B, K)
 
     chex.assert_equal_shape([target_policies[:, :, 0], target_values, valid_mask])
@@ -209,11 +212,11 @@ def compute_loss(
         'total_loss': total_loss,
         'policy_loss': policy_loss, # Log unweighted component
         'value_loss': value_loss,   # Log unweighted component
-        'reward_loss': reward_loss, # Log unweighted component
+        'reward_loss': reward_loss # Log unweighted component
         # Optionally log weighted versions too
-        'policy_loss_weighted': policy_loss_weight * policy_loss,
-        'value_loss_weighted': value_loss_weight * value_loss,
-        'reward_loss_weighted': reward_loss_weight * reward_loss,
+        #'policy_loss_weighted': policy_loss_weight * policy_loss,
+        #'value_loss_weighted': value_loss_weight * value_loss,
+        #'reward_loss_weighted': reward_loss_weight * reward_loss,
     }
 
     # Add regularization loss if applicable

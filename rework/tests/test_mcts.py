@@ -3,6 +3,9 @@ import jax
 import jax.numpy as jnp
 import chex
 from functools import partial
+import sys
+import os
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 # Assume these are in the correct path or PYTHONPATH is set
 from config import *

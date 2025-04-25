@@ -70,7 +70,9 @@ def step(key: chex.PRNGKey, state: TTTState, action: IDT) -> tuple[TTTState, che
         final_observation = _get_observation(final_state)
         # Reward is 1.0 if the current_player won, -1.0 if the other player won (on prev turn), 0.0 if draw
         # Since winning_player is the one who achieved the win state:
-        reward = jnp.where(is_draw, 0.0, 1.0).astype(FDT)
+        win_reward_value = 1.0
+        draw_reward_value = 0.0
+        reward = jnp.where(is_draw, draw_reward_value, win_reward_value).astype(FDT)
         return final_state, final_observation, reward
 
     # --- Check if game is already done ---

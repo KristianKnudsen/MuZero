@@ -242,4 +242,4 @@ if __name__ == "__main__":
         # We just need the network *instance* to call apply methods.
 
         # 3. Start Game
-        play_game(agent_params, network, human_player=env.PLAYER_X) # You can change to PLAYER_O
+        play_game(agent_params, network, human_player=env.PLAYER_O) # You can change to PLAYER_O

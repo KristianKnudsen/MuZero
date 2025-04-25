@@ -5,6 +5,9 @@ import jax
 import jax.numpy as jnp
 import optax
 import chex
+import sys
+import os
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 # Import components to be tested and their dependencies
 from training import compute_loss, train_step

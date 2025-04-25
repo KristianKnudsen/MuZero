@@ -115,7 +115,14 @@ def add_game(buffer: ReplayBuffer, game_with_padding: GameData) -> ReplayBuffer:
     # Slice the *input* game_with_padding arrays using len_to_copy
     obs_buffer_slot = obs_buffer_slot.at[:len_to_copy].set(game_with_padding.observations[:len_to_copy])
     act_buffer_slot = act_buffer_slot.at[:len_to_copy].set(game_with_padding.actions[:len_to_copy])
-    rew_buffer_slot = rew_buffer_slot.at[:len_to_copy].set(game_with_padding.rewards[:len_to_copy])
+
+    
+    len_for_rewards = min(game_len_concrete + 1, max_buffer_len)
+    # Copy slice [0:len_for_rewards] from input rewards to the buffer slot.
+    # This includes index L if len_for_rewards > L.
+    rew_buffer_slot = rew_buffer_slot.at[:len_for_rewards].set(game_with_padding.rewards[:len_for_rewards])
+
+
     pol_buffer_slot = pol_buffer_slot.at[:len_to_copy].set(game_with_padding.root_policies[:len_to_copy])
     val_buffer_slot = val_buffer_slot.at[:len_to_copy].set(game_with_padding.root_values[:len_to_copy])
 
@@ -144,7 +151,6 @@ def add_game(buffer: ReplayBuffer, game_with_padding: GameData) -> ReplayBuffer:
     )
 
 # --- Sampling Data ---
-
 @partial(jax.jit, static_argnames=("batch_size", "unroll_steps", "n_step", "discount"))
 def sample(
     buffer: ReplayBuffer,
@@ -153,90 +159,48 @@ def sample(
     unroll_steps: int, # K
     n_step: int,       # N
     discount: float
-) -> Tuple[TrainingBatch, chex.PRNGKey]: # Return updated key if needed internally (or handle outside)
+) -> Tuple[TrainingBatch, chex.PRNGKey]:
     """Samples a batch of trajectory segments for training, handling circular buffer."""
-
-    # --- Ensure buffer has enough data (Basic JIT-compatible check) ---
-    # A more robust check should ideally happen outside JIT before calling sample.
     can_sample = buffer.current_size > 0
-    # If not usable, return empty/dummy batch? Or rely on caller check?
-    # For now, assume caller ensures buffer.current_size >= 1
-
     key, game_key, time_key = jax.random.split(key, 3)
 
-    # --- 1. Sample Logical Game Indices ---
-    # Always sample a logical index from the available games [0, current_size - 1]
     sampled_logical_indices = jax.random.randint(
-        game_key,
-        shape=(batch_size,),
-        minval=0,
-        maxval=buffer.current_size # Exclusive maxval [0, current_size-1]
+        game_key, shape=(batch_size,), minval=0, maxval=buffer.current_size
     )
 
-    # --- 1b. Map Logical Indices to Physical Indices (Handles Circular Buffer) ---
     buffer_is_full = (buffer.current_size == buffer.buffer_size)
-
-    # Define functions for lax.cond
     def map_indices_if_full(log_indices: chex.Array) -> chex.Array:
-        # If buffer is full, map logical index `i` (0=oldest, B-1=newest)
-        # to physical index `(last_written_idx + 1 + i) % buffer_size`
-        physical_indices = (buffer.last_written_idx + 1 + log_indices) % buffer.buffer_size
-        return physical_indices
-
+        return (buffer.last_written_idx + 1 + log_indices) % buffer.buffer_size
     def use_indices_directly(log_indices: chex.Array) -> chex.Array:
-        # If buffer is not full, logical index `i` is the physical index `i`
         return log_indices
-
-    # Apply conditional mapping
     physical_game_indices = lax.cond(
-        buffer_is_full,
-        map_indices_if_full,   # Function to call if True (buffer full)
-        use_indices_directly,  # Function to call if False (buffer not full)
-        sampled_logical_indices # Argument to pass to the chosen function
+        buffer_is_full, map_indices_if_full, use_indices_directly, sampled_logical_indices
     )
-    # physical_game_indices now holds the correct indices to access the buffer arrays
 
-    # --- 2. Sample Time Indices ---
-    # Get the actual length of each sampled game using the *physical* indices
-    game_lengths = buffer.last_valid_index[physical_game_indices] + 1 # Get L for each game
-    # Ensure shapes match for assertion (or remove assertion in JIT)
-    # chex.assert_equal_shape((game_lengths, physical_game_indices)) # Might fail under JIT if shapes are dynamic
-
-    # Sample a start time 't' for each game segment
-    # We need at least one observation, so sample t from [0, L-1]
-    # Ensure maxval is non-negative for randint
-    max_start_time = jnp.maximum(0, game_lengths - 1) # Max valid index 't'
+    game_lengths = buffer.last_valid_index[physical_game_indices] + 1 # L
+    max_start_time = jnp.maximum(0, game_lengths - 1)
     sampled_start_times = jax.random.randint(
-        time_key,
-        shape=(batch_size,),
-        minval=0,
-        # maxval is exclusive, so add 1. Ensure it's at least 1 if game_length > 0
-        maxval=jnp.maximum(1, max_start_time + 1)
+        time_key, shape=(batch_size,), minval=0, maxval=jnp.maximum(1, max_start_time + 1)
     )
-    # Clip sampled time if game_length was somehow 0 (shouldn't happen)
     sampled_start_times = jnp.where(game_lengths > 0, sampled_start_times, 0)
 
-
-    # --- 3. Gather Trajectory Data (Vectorized) ---
-    # Use vmap to apply gathering logic per sample in the batch
     vectorized_gather = vmap(
         _gather_single_trajectory,
-        # Map over physical game indices, start times, and game lengths
         in_axes=(0, 0, 0, None, None, None, None, None, None, None, None),
-        out_axes=0 # Stack results along batch dimension
+        out_axes=0
     )
 
     (
-        observations_traj,       # (B, K+1, O)
-        actions_traj,            # (B, K)
-        target_rewards_traj,     # (B, K) - r_{t+1} to r_{t+K}
-        target_policies_traj,    # (B, K, A) - pi_t to pi_{t+K-1}
-        target_values_traj,      # (B, K) - z_t to z_{t+K-1}
-        valid_mask               # (B, K)
+        observations_traj,
+        actions_traj,
+        target_rewards_traj,
+        target_policies_traj,
+        target_values_traj,
+        valid_mask
     ) = vectorized_gather(
-        physical_game_indices, # <<< Use the mapped physical indices
+        physical_game_indices,
         sampled_start_times,
-        game_lengths,           # Pass actual game lengths
+        game_lengths,
         buffer.observations,    # (Buf, MaxT, O)
         buffer.actions,         # (Buf, MaxT)
         buffer.rewards,         # (Buf, MaxT)
@@ -247,7 +211,6 @@ def sample(
         discount                # gamma
     )
 
-    # --- 4. Construct Batch ---
     training_batch = TrainingBatch(
         observations_traj=observations_traj,
         actions_traj=actions_traj,
@@ -257,112 +220,95 @@ def sample(
         valid_mask=valid_mask
     )
 
-    return training_batch, key # Return key if stateful sampling needed later
-
-# --- Helper for Sampling (Applied per batch element via vmap) ---
+    return training_batch, key
 
 def _gather_single_trajectory(
     game_idx: IDT,              # Scalar index of the game in the buffer
     start_time: IDT,            # Scalar start time 't' within the game
-    game_length: IDT,           # Scalar actual length 'L' of this game
-    all_obs: chex.Array,        # (Buf, MaxT, O) - Full buffer data
-    all_act: chex.Array,        # (Buf, MaxT)
-    all_rew: chex.Array,        # (Buf, MaxT)
-    all_pol: chex.Array,        # (Buf, MaxT, A)
-    all_val: chex.Array,        # (Buf, MaxT)
+    game_length: IDT,           # Scalar actual length 'L' of the game
+    all_obs: chex.Array,        # Full buffer observations (Buf, MaxT, O)
+    all_act: chex.Array,        # Full buffer actions (Buf, MaxT)
+    all_rew: chex.Array,        # Full buffer rewards (Buf, MaxT)
+    all_pol: chex.Array,        # Full buffer policies (Buf, MaxT, A)
+    all_val: chex.Array,        # Full buffer root values (Buf, MaxT)
     K: int,                     # Unroll steps
     N: int,                     # N-step return steps
     discount: float             # Discount factor gamma
 ) -> Tuple[chex.Array, chex.Array, chex.Array, chex.Array, chex.Array, chex.Array]:
-    """Gathers data and computes targets for one trajectory segment."""
+    """Gathers data for one trajectory segment and computes N-step targets."""
 
-    max_game_len = all_obs.shape[1] # Get max_len from data
+    max_game_len = all_obs.shape[1] # Max length stored in buffer
 
-    # --- Indices needed relative to game start ---
-    # Observations: t, t+1, ..., t+K => indices [start_time, start_time + K]
-    obs_indices = start_time + jnp.arange(K + 1)
-    # Actions: t+1, ..., t+K => indices [start_time + 1, start_time + K]
-    act_indices = start_time + jnp.arange(1, K + 1)
-    # Policies/Values/Targets: t, ..., t+K-1 => indices [start_time, start_time + K - 1]
-    policy_val_indices = start_time + jnp.arange(K)
-    # Rewards: t+1, ..., t+K => indices [start_time + 1, start_time + K] (same as actions)
-    reward_indices = act_indices
+    # --- Calculate Indices for Gathering ---
+    obs_indices = start_time + jnp.arange(K + 1)        # Indices for s_t, ..., s_{t+K}
+    act_indices = start_time + jnp.arange(1, K + 1)     # Indices for a_{t+1}, ..., a_{t+K}
+    policy_val_indices = start_time + jnp.arange(K)     # Indices for pi_t, v_t, ..., pi_{t+K-1}, v_{t+K-1}
+    reward_indices = act_indices                        # Indices for r_{t+1}, ..., r_{t+K}
 
-    # --- Masking based on actual game length ---
-    # Valid if index < game_length AND index < max_game_len
+    # --- Determine Validity Masks ---
+    # Observation s_k is valid if k < L and k < MaxT
     obs_valid = (obs_indices < game_length) & (obs_indices < max_game_len)
-    act_valid = (act_indices < game_length) & (act_indices < max_game_len)
-    policy_val_valid = (policy_val_indices < game_length) & (policy_val_indices < max_game_len)
-    reward_valid = act_valid # Rewards share validity with actions
+    # State s_k (indices t to t+K-1) is valid if k < L and k < MaxT
+    state_valid_for_targets = (policy_val_indices < game_length) & (policy_val_indices < max_game_len)
 
-    # --- Gather Data with Masking/Padding ---
-    # Use valid indices, gather from buffer, pad with 0 otherwise
-    # Observations: s_t to s_{t+K}
-    obs_traj = jnp.take(all_obs[game_idx], obs_indices, axis=0, mode='clip') # Clip ensures valid index
-    obs_traj = jnp.where(obs_valid[:, None], obs_traj, 0.0) # Apply mask
+    # --- Gather Trajectory Data ---
+    obs_traj = jnp.take(all_obs[game_idx], obs_indices, axis=0, mode='clip')
+    obs_traj = jnp.where(obs_valid[:, None], obs_traj, 0.0) # Mask invalid observations
 
-    # Actions: a_{t+1} to a_{t+K}
     act_traj = jnp.take(all_act[game_idx], act_indices, axis=0, mode='clip')
-    act_traj = jnp.where(act_valid, act_traj, UNVISITED) # Mask, pad with UNVISITED
+    act_traj = jnp.where(state_valid_for_targets, act_traj, UNVISITED) # Mask invalid actions
 
-    # Policies: pi_t to pi_{t+K-1}
     pol_traj = jnp.take(all_pol[game_idx], policy_val_indices, axis=0, mode='clip')
-    pol_traj = jnp.where(policy_val_valid[:, None], pol_traj, 0.0) # Mask, pad with 0
+    pol_traj = jnp.where(state_valid_for_targets[:, None], pol_traj, 0.0) # Mask invalid policies
 
-    # Rewards (immediate): r_{t+1} to r_{t+K}
+    # Gather immediate rewards (r_{t+1}..r_{t+K}) needed for dynamics loss & N-step calc
     rew_traj = jnp.take(all_rew[game_idx], reward_indices, axis=0, mode='clip')
-    rew_traj = jnp.where(reward_valid, rew_traj, 0.0) # Mask, pad with 0
+    rew_traj = jnp.where(state_valid_for_targets, rew_traj, 0.0) # Mask invalid rewards
 
-    # --- Calculate N-step Target Values (z_t to z_{t+K-1}) ---
-    # Use lax.scan for the sequential dependency in target calculation
-    def compute_target_scan_body(carry_bootstrap_val, k):
-        # k ranges from 0 to K-1
-        # target_value_k = 0.0 # Reset for each step k
-        current_time_base = start_time + k # This is 't' for the k-th target z_k
+    # --- Compute N-step Value Targets (z_t to z_{t+K-1}) ---
+    def compute_target_scan_body(carry_unused, k):
+        # Calculate target z_k for state s_{start_time + k}
+        current_time_base = start_time + k # Time index 't' for this iteration
 
-        # Calculate sum of discounted rewards for N steps
-        n_indices = current_time_base + jnp.arange(1, N + 1) # r_{t+1} ... r_{t+N}
-        n_valid = (n_indices < game_length) & (n_indices < max_game_len)
-        n_rewards = jnp.take(all_rew[game_idx], n_indices, axis=0, mode='clip')
-        n_rewards = jnp.where(n_valid, n_rewards, 0.0)
-
-        discounts = jnp.power(discount, jnp.arange(N)) # gamma^0 to gamma^{N-1}
+        # Calculate sum of discounted rewards r_{t+1} to r_{t+N}
+        n_reward_indices = current_time_base + jnp.arange(1, N + 1)
+        # Reward r_i is valid if state s_{i-1} was valid (i.e., i <= L) and index is within buffer bounds
+        n_reward_valid = (n_reward_indices <= game_length) & (n_reward_indices < max_game_len)
+        n_rewards = jnp.take(all_rew[game_idx], n_reward_indices, axis=0, mode='clip')
+        n_rewards = jnp.where(n_reward_valid, n_rewards, 0.0) # Zero out invalid rewards
+        discounts = jnp.power(discount, jnp.arange(N))
         reward_sum = jnp.sum(discounts * n_rewards)
 
-        # Calculate bootstrap value
-        bootstrap_idx = current_time_base + N # s_{t+N}
+        # Get bootstrap value v_{t+N}
+        bootstrap_idx = current_time_base + N
+        # Value v_i is valid if state s_i was valid (i.e., i < L) and index is within buffer bounds
         bootstrap_valid = (bootstrap_idx < game_length) & (bootstrap_idx < max_game_len)
-        bootstrap_val = jnp.take(all_val[game_idx], bootstrap_idx, axis=0, mode='clip')
-        bootstrap_val = jnp.where(bootstrap_valid, bootstrap_val, 0.0) # Use 0 if state is terminal/invalid
+        raw_bootstrap_val = jnp.take(all_val[game_idx], bootstrap_idx, axis=0, mode='clip')
+        raw_bootstrap_val = jnp.where(bootstrap_valid, raw_bootstrap_val, 0.0) # Zero out invalid value
 
-        # Combine rewards and bootstrap value
-        target_value_k = reward_sum + (discount**N) * bootstrap_val
+        # Adjust bootstrap value for player perspective if N is odd (for zero-sum games)
+        flip_multiplier = jnp.where(N % 2 == 1, -1.0, 1.0).astype(FDT)
+        adjusted_bootstrap_val = flip_multiplier * raw_bootstrap_val
 
-        # The 'carry' isn't really needed here, just passing dummy state
-        # The output of the scan body is the calculated target for step k
-        return carry_bootstrap_val, target_value_k
+        # Calculate final N-step target z_k
+        target_value_k = reward_sum + (discount**N) * adjusted_bootstrap_val
+        return carry_unused, target_value_k
 
-    # Initial carry for scan (not used meaningfully here)
-    init_carry = 0.0
-    # Scan over the K steps for which we need targets
-    _, target_values_scan = lax.scan(compute_target_scan_body, init_carry, jnp.arange(K))
-    # target_values_scan has shape (K,)
+    # Use lax.scan to compute targets z_t to z_{t+K-1}
+    _, target_values_scan = lax.scan(compute_target_scan_body, 0.0, jnp.arange(K)) # Shape (K,)
 
-    # Mask the calculated targets based on policy validity (target z_k is valid if state s_k was valid)
-    target_values_traj = jnp.where(policy_val_valid, target_values_scan, 0.0)
+    # Mask the computed targets based on state validity
+    target_values_traj = jnp.where(state_valid_for_targets, target_values_scan, 0.0)
 
-    # Define the valid mask for the output batch (steps 0 to K-1)
-    # A step is valid if the policy/value at that step was valid
-    output_valid_mask = policy_val_valid # Shape (K,)
+    # The final validity mask corresponds to states s_t to s_{t+K-1}
+    output_valid_mask = state_valid_for_targets.astype(jnp.bool_)
 
-    # Return all gathered/calculated components
     return (
-        obs_traj,           # (K+1, O)
-        act_traj,           # (K,)
-        rew_traj,           # (K,)
-        pol_traj,           # (K, A)
-        target_values_traj, # (K,)
-        output_valid_mask   # (K,) - Mask for the K steps (t to t+K-1)
+        obs_traj,           # (K+1, O)  - s_t to s_{t+K}
+        act_traj,           # (K,)      - a_{t+1} to a_{t+K}
+        rew_traj,           # (K,)      - r_{t+1} to r_{t+K} (immediate rewards)
+        pol_traj,           # (K, A)    - pi_t to pi_{t+K-1}
+        target_values_traj, # (K,)      - z_t to z_{t+K-1}
+        output_valid_mask   # (K,)      - Mask for steps t to t+K-1
     )
-
 # --- END OF FILE ReplayBuffer.py ---

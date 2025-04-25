@@ -7,6 +7,9 @@ import chex
 from functools import partial
 from typing import Tuple, Any, Dict
 import numpy as np
+import sys
+import os
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 # Assume imports from your project are correct
 from config import *

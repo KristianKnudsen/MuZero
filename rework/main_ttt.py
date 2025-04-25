@@ -19,7 +19,7 @@ import training # <<< Import the training module
 # --- 1. Configuration ---
 
 # Buffer Config
-BUFFER_SIZE = 2500 # Increase buffer size for actual training
+BUFFER_SIZE = 10 # Increase buffer size for actual training
 MAX_GAME_LEN_BUFFER = env.MAX_STEPS_IN_GAME + 1
 buffer_config = ReplayBuffer.BufferConfig(
     buffer_size=BUFFER_SIZE,
@@ -36,7 +36,7 @@ DYN_INTER_SIZE = 64
 PRED_INTER_SIZE = 64
 
 # MCTS Config
-NUM_SIMULATIONS = 20 # Maybe more simulations for better policy
+NUM_SIMULATIONS = 25 # Maybe more simulations for better policy
 C_PUCT = 1.0
 C1 = 1.0
 C2 = 19652.0
@@ -44,7 +44,7 @@ DIRICHLET_ALPHA = 0.3
 DIRICHLET_EPSILON = 0.1
 DISCOUNT = 1.0 # N-step returns need discount if not 1.0
 N_STEP_RETURN = 9  # How many steps for calculating value target
-K_UNROLL_STEPS = 5 # How many steps to unroll network for loss
+K_UNROLL_STEPS = 4 # How many steps to unroll network for loss
 
 BACKUP_DISCOUNT = 1.0 # Typically 1.0 for backup in perfect info games
 TWO_PLAYER = True
@@ -80,10 +80,10 @@ runner_config = run_game.EpisodeRunnerConfig(
 )
 
 # --- Training Hyperparameters --- <<< NEW SECTION
-NUM_TRAINING_STEPS = 100000
-BATCH_SIZE = 16
+NUM_TRAINING_STEPS = 40
+BATCH_SIZE = 1
 LEARNING_RATE = 1e-3 # Starting learning rate
-LOG_FREQ = 32 # How often to print loss
+LOG_FREQ = 10 # How often to print loss
 
 # --- 2. Initialization ---
 
@@ -180,6 +180,14 @@ for step in range(NUM_TRAINING_STEPS):
                 discount=DISCOUNT
             )
 
+            assert isinstance(sampled_batch, ReplayBuffer.TrainingBatch)
+
+            print(sampled_batch.valid_mask)
+            print(sampled_batch.observations_traj)
+            print(sampled_batch.actions_traj)
+            print('r', sampled_batch.target_rewards_traj)
+            print('v', sampled_batch.target_values_traj)
+
             # Perform training step
             # Pass only params to train_step, as opt_state is based on params
             # The loss function internally uses the 'params' from the variable dict
@@ -217,6 +225,13 @@ for step in range(NUM_TRAINING_STEPS):
 print("\n--- Training Finished ---")
 
 # --- END OF FILE main_ttt.py ---
+if False:
+    for o, a, lvidx, r in zip(replay_buffer.observations, replay_buffer.actions, replay_buffer.last_valid_index, replay_buffer.rewards):
+        print('o', o)
+        print('a', a)
+        print('last valid index', lvidx)
+        print('r', r)
+
 
 import pickle # For simple saving
 
