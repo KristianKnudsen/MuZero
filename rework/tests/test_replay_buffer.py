@@ -544,3 +544,105 @@ def test_sample_n_step_target_perspective(
     # --- Assert ---
     # Check if the sampled targets match the manually calculated ones (with flip)
     chex.assert_trees_all_close(sampled_targets_jnp, expected_targets_jnp, atol=1e-5)
+
+
+def test_sample_retrieves_terminal_action(
+    empty_buffer: ReplayBuffer,
+    buffer_config: BufferConfig,
+    initial_key: chex.PRNGKey
+):
+    """
+    Tests if sample correctly retrieves the action taken from the last non-terminal state.
+    """
+    buffer = empty_buffer
+    T = buffer_config.max_game_len
+    O = buffer_config.obs_dim
+    A = buffer_config.num_actions
+
+    # --- 1. Create GameData with a known terminal action ---
+    game_len = 4 # States s0, s1, s2, s3. Last state is s3. Terminal action taken from s3.
+    terminal_action = jnp.array(A - 1, dtype=IDT) # Use last possible action as terminal action
+
+    # Create dummy data, ensuring action at index L=game_len is set
+    obs_np = jnp.arange(T * O, dtype=FDT).reshape(T, O) * 0.1
+    # Actions: 0, 1, 2, terminal_action, -1, ...
+    act_np = jnp.full((T,), UNVISITED, dtype=IDT)
+    for i in range(game_len):
+        act_np = act_np.at[i].set(jnp.array(i % A, dtype=IDT))
+    act_np = act_np.at[game_len].set(terminal_action) # <<< SET TERMINAL ACTION a_L
+
+    rew_np = jnp.zeros((T,), dtype=FDT)
+    rew_np = rew_np.at[game_len].set(1.0) # Reward r_L received entering terminal state (optional for this test)
+    pol_np = jnp.zeros((T, A), dtype=FDT)
+    val_np = jnp.zeros((T,), dtype=FDT)
+
+    known_game_data = GameData(
+        observations=jnp.asarray(obs_np),
+        actions=jnp.asarray(act_np),
+        rewards=jnp.asarray(rew_np),
+        root_policies=jnp.asarray(pol_np),
+        root_values=jnp.asarray(val_np),
+        game_length=jnp.array(game_len, dtype=IDT)
+    )
+    print(f"\n--- Known Game Data ---")
+    print(f"Game Length (L): {known_game_data.game_length.item()}")
+    print(f"Actions Stored (Indices 0 to L+1): {known_game_data.actions[:game_len+2]}")
+    chex.assert_equal(known_game_data.actions[game_len], terminal_action)
+
+    # --- 2. Add to Buffer ---
+    buffer = add_game(buffer, known_game_data)
+    assert buffer.current_size == 1
+    # Verify storage (optional sanity check)
+    assert buffer.actions[0, game_len].item() == terminal_action.item()
+    assert buffer.last_valid_index[0].item() == game_len - 1
+
+    # --- 3. Sample a segment ending at the last valid state ---
+    batch_size = 1
+    unroll_steps = game_len # K = L -> Sample steps k=0..L-1
+    n_step = 1
+    discount = 1.0
+    key = initial_key
+
+    # We need start_time t=0 to get the full relevant segment
+    # To force this, we can call _gather_single_trajectory directly, or sample
+    # multiple times hoping to get t=0 (less reliable). Let's call helper.
+
+    key, gather_key = jax.random.split(key) # Not really used by helper
+    (
+        obs_traj, act_traj, rew_traj, pol_traj, target_val_traj, valid_mask
+    ) = ReplayBuffer._gather_single_trajectory(
+        game_idx=jnp.array(0, dtype=IDT),       # Only one game in buffer
+        start_time=jnp.array(0, dtype=IDT),     # Start at the beginning
+        game_length=known_game_data.game_length,# L=4
+        all_obs=buffer.observations,
+        all_act=buffer.actions,
+        all_rew=buffer.rewards,
+        all_pol=buffer.target_policies,
+        all_val=buffer.root_values,
+        K=unroll_steps,                         # K=4, so we sample actions a1..a4
+        N=n_step,                               # N=1
+        discount=discount                       # 1.0
+    )
+
+    # --- 4. Assert Action ---
+    # act_traj contains [a1, a2, a3, a4] (indices k=0, 1, 2, 3)
+    # a4 is the terminal action, taken from state s3 (last valid state)
+    # It corresponds to k = L - 1 = 4 - 1 = 3 within act_traj
+    terminal_action_index_in_traj = game_len - 1
+
+    print(f"\n--- Sampled Trajectory ---")
+    print(f"Sampled Actions (a_{{t+1}}..a_{{t+K}}): {act_traj}") # K=L=4 -> a1, a2, a3, a4
+    print(f"Valid Mask: {valid_mask}") # Should be [T, T, T, T]
+
+    # Check the action corresponding to the last valid state transition
+    retrieved_terminal_action = act_traj[terminal_action_index_in_traj]
+
+    print(f"Expected Terminal Action (a_L): {terminal_action.item()}")
+    print(f"Retrieved Action at index k=L-1 ({terminal_action_index_in_traj}): {retrieved_terminal_action.item()}")
+
+    assert retrieved_terminal_action == terminal_action, \
+        f"Sampled action for last step ({retrieved_terminal_action}) doesn't match stored terminal action ({terminal_action})."
+
+    # Also check that the mask for this step is True
+    assert valid_mask[terminal_action_index_in_traj], \
+        f"Valid mask for the terminal action step (k={terminal_action_index_in_traj}) should be True."

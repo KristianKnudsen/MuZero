@@ -9,38 +9,37 @@ import time
 
 # Import necessary components from your project
 from config import *
+# Ensure NetworkOutputInitial and NetworkOutputRecurrent are imported
+from nn_handler import MuZeroNetwork, NetworkOutputInitial, NetworkOutputRecurrent
 import nn_handler
 import run_mcts
 import run_game # For select_action
 import tic_tac_toe_env as env
 
 # --- Configuration (MUST MATCH TRAINING) ---
-# Copy the exact same configuration values used during training
-# Network Config
+# (Configuration remains the same)
 HIDDEN_SIZE = 128
 ACTION_EMBED_SIZE = 16
 REP_INTER_SIZE = 64
 DYN_INTER_SIZE = 64
 PRED_INTER_SIZE = 64
-
-# MCTS Config0
-
-NUM_SIMULATIONS = 20 # Use the same simulation count as training for fair comparison
+NUM_SIMULATIONS = 20
 C_PUCT = 1.0
 C1 = 1.0
-C2 = 1965   
-DIRICHLET_ALPHA = 0.3 # Noise is not typically used during evaluation/play
-DIRICHLET_EPSILON = 0.1 # Turn off noise for greedy play
+C2 = 1965
+DIRICHLET_ALPHA = 0.3
+DIRICHLET_EPSILON = 0.0 # <<< Turn off noise for greedy play during evaluation
 DISCOUNT = 1.0
 BACKUP_DISCOUNT = 1.0
 TWO_PLAYER = True
+MAX_NODES_TREE = NUM_SIMULATIONS * 2
+AGENT_TEMP = 0.0 # <<< Set temperature to 0 for greedy action selection
+
 
 puct_config = PuctConfig(c1=jnp.array(C1, dtype=FDT), c2=jnp.array(C2, dtype=FDT))
 dirichlet_config = DirichletConfig(dirichlet_alpha=jnp.array(DIRICHLET_ALPHA, dtype=FDT),
                                    dirichlet_epsilon=jnp.array(DIRICHLET_EPSILON, dtype=FDT)) # Epsilon=0
 backup_config = BackConfig(discount=jnp.array(BACKUP_DISCOUNT, dtype=FDT), two_player_game=TWO_PLAYER)
-
-
 
 mcts_config = run_mcts.MCTSConfig(
     puct_config=puct_config,
@@ -49,19 +48,15 @@ mcts_config = run_mcts.MCTSConfig(
     num_simulations=NUM_SIMULATIONS
 )
 
-# Tree Structure Config
-MAX_NODES_TREE = NUM_SIMULATIONS * 2
 tree_structure_config = TreeStructureConfig(
     hidden_size=HIDDEN_SIZE,
     max_nodes=MAX_NODES_TREE,
     num_actions=env.NUM_ACTIONS
 )
 
-# Action selection for agent (Greedy)
-AGENT_TEMP = 0.25 # Set temperature to 0 for greedy action selection
 
 # --- Helper Functions ---
-
+# (print_board, load_params remain the same)
 def print_board(board: chex.Array):
     """Prints the Tic-Tac-Toe board."""
     print("-" * 13)
@@ -83,7 +78,6 @@ def load_params(path="ttt_muzero_params.pkl"):
     try:
         with open(path, "rb") as f:
             params = pickle.load(f)
-        # Ensure params are JAX arrays (pickle might preserve numpy)
         params = jax.tree_util.tree_map(jnp.asarray, params)
         print(f"Successfully loaded parameters from {path}")
         return params
@@ -97,41 +91,51 @@ def load_params(path="ttt_muzero_params.pkl"):
 
 # --- Main Play Function ---
 
-def play_game(agent_params: chex.ArrayTree, network: nn_handler.MuZeroNetwork, human_player: IDT = env.PLAYER_X):
+def play_game(agent_params: chex.ArrayTree, network: MuZeroNetwork, human_player: IDT = env.PLAYER_X):
     """Runs an interactive game session."""
     key = jax.random.PRNGKey(int(time.time())) # Seed with current time
+    agent_variables = {'params': agent_params} # Assuming only params needed
 
-    # Prepare network variables (assuming only params are needed)
-    agent_variables = {'params': agent_params}
-
-    # Bind network apply functions (must match main_ttt.py structure)
-    @functools.partial(jax.jit, static_argnums=(3,))
-    def network_apply_initial_fn(variables, obs, rngs_dict, network_instance):
+    # --- Define bound network functions ---
+    # Initial Inference Function (h -> f) - Returns output struct
+    @functools.partial(jax.jit, static_argnames=("network_instance",))
+    def apply_initial_inference(variables, obs, rngs_dict, network_instance):
+        # No mutable state needed for inference typically
         output = network_instance.apply(variables, obs, method=network_instance.initial_inference, rngs=rngs_dict)
-        return output # Return only output
+        return output
 
-    @functools.partial(jax.jit, static_argnums=(4,))
-    def network_apply_recurrent_fn(variables, hidden_state, action, rngs_dict, network_instance):
+    # Recurrent Inference Function (g -> f) - Returns output struct
+    @functools.partial(jax.jit, static_argnames=("network_instance",))
+    def apply_recurrent_inference(variables, hidden_state, action, rngs_dict, network_instance):
+         # No mutable state needed for inference typically
         output = network_instance.apply(variables, hidden_state, action, method=network_instance.recurrent_inference, rngs=rngs_dict)
-        return output # Return only output
+        return output
 
-    # --- Modified apply functions for MCTS during play ---
-    # MCTS expects functions that return (output, variables) tuple
-    @functools.partial(jax.jit, static_argnums=(3,))
-    def mcts_network_apply_initial_fn(variables, obs, rngs_dict, network_instance):
+    # --- Modified apply functions specifically for MCTS internal calls ---
+    # These need to return (output, updated_variables) even if variables don't change
+    @functools.partial(jax.jit, static_argnames=("network_instance",))
+    def mcts_apply_initial(variables, obs, rngs_dict, network_instance):
         output = network_instance.apply(variables, obs, method=network_instance.initial_inference, rngs=rngs_dict)
-        return output, variables # Return unchanged variables for MCTS internal state
+        return output, variables # Return unchanged variables
 
-    @functools.partial(jax.jit, static_argnums=(4,))
-    def mcts_network_apply_recurrent_fn(variables, hidden_state, action, rngs_dict, network_instance):
+    @functools.partial(jax.jit, static_argnames=("network_instance",))
+    def mcts_apply_recurrent(variables, hidden_state, action, rngs_dict, network_instance):
         output = network_instance.apply(variables, hidden_state, action, method=network_instance.recurrent_inference, rngs=rngs_dict)
-        return output, variables # Return unchanged variables for MCTS internal state
+        return output, variables # Return unchanged variables
 
-    bound_initial_fn = functools.partial(mcts_network_apply_initial_fn, network_instance=network)
-    bound_recurrent_fn = functools.partial(mcts_network_apply_recurrent_fn, network_instance=network)
+    # Bind the instance to the functions
+    bound_initial_fn = functools.partial(apply_initial_inference, network_instance=network)
+    bound_recurrent_fn = functools.partial(apply_recurrent_inference, network_instance=network)
+    bound_mcts_initial_fn = functools.partial(mcts_apply_initial, network_instance=network)
+    bound_mcts_recurrent_fn = functools.partial(mcts_apply_recurrent, network_instance=network)
 
-    # MCTS Static Config (for run_mcts)
-    mcts_static_config = {"hidden_size": HIDDEN_SIZE, "num_actions": env.NUM_ACTIONS, "max_nodes": MAX_NODES_TREE}
+    # --- vmap the recurrent function for batch prediction ---
+    # Signature: (variables, hidden_state, action, rngs_dict)
+    # We want to map over the 'action' argument (position 2 in the bound func signature)
+    # out_axes=0 means stack the NetworkOutputRecurrent results
+    vmapped_recurrent_fn = jax.vmap(
+        bound_recurrent_fn, in_axes=(None, None, 0, None), out_axes=0
+    )
 
     # --- Game Start ---
     key, reset_key = jax.random.split(key)
@@ -139,10 +143,8 @@ def play_game(agent_params: chex.ArrayTree, network: nn_handler.MuZeroNetwork, h
     done = False
 
     print("\n--- New Game ---")
-    if human_player == env.PLAYER_X:
-        print("You are Player X (starts first)")
-    else:
-        print("You are Player O")
+    if human_player == env.PLAYER_X: print("You are Player X (starts first)")
+    else: print("You are Player O")
 
     while not done:
         print_board(state.board)
@@ -150,6 +152,7 @@ def play_game(agent_params: chex.ArrayTree, network: nn_handler.MuZeroNetwork, h
 
         if state.current_player == human_player:
             # --- Human Turn ---
+            # (Input handling remains the same)
             print("Your turn.")
             action = -1
             while action < 0:
@@ -172,34 +175,54 @@ def play_game(agent_params: chex.ArrayTree, network: nn_handler.MuZeroNetwork, h
             print("Agent's turn...")
             key, mcts_key, action_key = jax.random.split(key, 3)
 
+            # 1. Get Initial Hidden State and Value Prediction
+            # Use bound_initial_fn which returns only the output struct
+            initial_pred_out: nn_handler.NetworkOutputInitial = bound_initial_fn(agent_variables, obs, None)
+            initial_hidden_state = initial_pred_out.hidden_state
+            print(f"Network initial value pred v(s_t): {initial_pred_out.value.item():.4f}")
+
+            # 2. Get Reward Predictions for all actions using vmap
+            all_actions = jnp.arange(env.NUM_ACTIONS, dtype=IDT)
+            # Call the vmapped recurrent function
+            batch_recurrent_out: nn_handler.NetworkOutputRecurrent = vmapped_recurrent_fn(
+                agent_variables, initial_hidden_state, all_actions, None
+            )
+            all_reward_preds = batch_recurrent_out.reward # Shape: [num_actions]
+            # Also get next value predictions if desired
+            # all_next_value_preds = batch_recurrent_out.value
+
+            # 3. Print Reward Predictions for Valid Actions
+            print("Network predicted rewards r(s_t, a) for valid actions:")
+            reward_preds_str = "  "
+            for a in range(env.NUM_ACTIONS):
+                if valid_mask[a]:
+                    reward_preds_str += f"Action {a}: {all_reward_preds[a].item():.3f} | "
+            print(reward_preds_str)
+
+            # 4. Run MCTS
             mcts_input = run_mcts.MCTSInput(
-                initial_network_variables=agent_variables, # Pass current agent variables
+                initial_network_variables=agent_variables,
                 root_observation=obs,
                 root_valid_mask=valid_mask,
-                mcts_config=mcts_config # Use config with epsilon=0
+                mcts_config=mcts_config
             )
-            # Inside play_vs_agent.py -> play_game -> else (Agent turn) BEFORE MCTS call
-            initial_pred_out, _ = mcts_network_apply_initial_fn(agent_variables, obs, None, network)
-            print(f"Network initial value pred for current state: {initial_pred_out.value.item():.4f}")
-            # ... then call run_mcts ...
-
-            # Run MCTS - returns (policy, final_tree, final_variables)
             policy_probs, _, agent_variables = run_mcts.run_mcts(
                 mcts_input=mcts_input,
                 key=mcts_key,
-                network_apply_initial_fn=bound_initial_fn,
-                network_apply_recurrent_fn=bound_recurrent_fn,
+                # Pass the MCTS-specific apply functions now
+                network_apply_initial_fn=bound_mcts_initial_fn,
+                network_apply_recurrent_fn=bound_mcts_recurrent_fn,
                 hidden_size=HIDDEN_SIZE,
                 num_actions=env.NUM_ACTIONS,
                 max_nodes=MAX_NODES_TREE
             )
 
-            # Select action greedily
+            # 5. Select action greedily based on MCTS policy
             action, _ = run_game.select_action(
                 policy_probs=policy_probs,
-                key=action_key, # Key is not used when temp=0
+                key=action_key,
                 valid_mask=valid_mask,
-                temperature=AGENT_TEMP, # Greedy selection
+                temperature=AGENT_TEMP, # Should be 0 for greedy
                 num_actions=env.NUM_ACTIONS
             )
             print(f"Agent chose action: {action.item()}")
@@ -209,26 +232,18 @@ def play_game(agent_params: chex.ArrayTree, network: nn_handler.MuZeroNetwork, h
         state, obs, reward, done, _ = env.step(step_key, state, action)
 
     # --- Game Over ---
+    # (Game over printing remains the same)
     print("\n--- Game Over ---")
     print_board(state.board)
-    if state.winner == human_player:
-        print("Congratulations! You won!")
-    elif state.winner == -human_player:
-        print("The Agent won!")
-    else:
-        print("It's a draw!")
+    if state.winner == human_player: print("Congratulations! You won!")
+    elif state.winner == -human_player: print("The Agent won!")
+    else: print("It's a draw!")
+
 
 # --- Script Execution ---
-
 if __name__ == "__main__":
-    # 1. Load Parameters
     agent_params = load_params()
-
     if agent_params is not None:
-        # 2. Initialize Network (like in main_ttt.py, but no randomness needed)
-        # Create dummy observation for shape inference during network setup
-        dummy_obs = jnp.zeros((env.OBS_DIM,), dtype=FDT)
-        dummy_action = jnp.array(0, dtype=IDT)
         # Create network instance
         network = nn_handler.MuZeroNetwork(
                 hidden_size=HIDDEN_SIZE,
@@ -238,8 +253,5 @@ if __name__ == "__main__":
                 dynamics_intermediate_size=DYN_INTER_SIZE,
                 prediction_intermediate_size=PRED_INTER_SIZE
             )
-        # Note: We don't need network.init here, as we are loading parameters.
-        # We just need the network *instance* to call apply methods.
-
-        # 3. Start Game
-        play_game(agent_params, network, human_player=env.PLAYER_O) # You can change to PLAYER_O
+        # Start Game
+        play_game(agent_params, network, human_player=env.PLAYER_O) # Start as P1

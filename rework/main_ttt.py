@@ -19,7 +19,7 @@ import training # <<< Import the training module
 # --- 1. Configuration ---
 
 # Buffer Config
-BUFFER_SIZE = 10 # Increase buffer size for actual training
+BUFFER_SIZE = 1000 # Increase buffer size for actual training
 MAX_GAME_LEN_BUFFER = env.MAX_STEPS_IN_GAME + 1
 buffer_config = ReplayBuffer.BufferConfig(
     buffer_size=BUFFER_SIZE,
@@ -80,10 +80,10 @@ runner_config = run_game.EpisodeRunnerConfig(
 )
 
 # --- Training Hyperparameters --- <<< NEW SECTION
-NUM_TRAINING_STEPS = 40
-BATCH_SIZE = 1
+NUM_TRAINING_STEPS = 100000
+BATCH_SIZE = 10
 LEARNING_RATE = 1e-3 # Starting learning rate
-LOG_FREQ = 10 # How often to print loss
+LOG_FREQ = 20 # How often to print loss
 
 # --- 2. Initialization ---
 
@@ -182,11 +182,11 @@ for step in range(NUM_TRAINING_STEPS):
 
             assert isinstance(sampled_batch, ReplayBuffer.TrainingBatch)
 
-            print(sampled_batch.valid_mask)
+            """print(sampled_batch.valid_mask)
             print(sampled_batch.observations_traj)
             print(sampled_batch.actions_traj)
             print('r', sampled_batch.target_rewards_traj)
-            print('v', sampled_batch.target_values_traj)
+            print('v', sampled_batch.target_values_traj)"""
 
             # Perform training step
             # Pass only params to train_step, as opt_state is based on params

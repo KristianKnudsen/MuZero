@@ -222,15 +222,15 @@ def sample(
 
     return training_batch, key
 
-def _gather_single_trajectory(
+'''def _gather_single_trajectory(
     game_idx: IDT,              # Scalar index of the game in the buffer
     start_time: IDT,            # Scalar start time 't' within the game
-    game_length: IDT,           # Scalar actual length 'L' of the game
+    game_length: IDT,           # Scalar actual length 'L' of the game (last valid state index is L-1)
     all_obs: chex.Array,        # Full buffer observations (Buf, MaxT, O)
-    all_act: chex.Array,        # Full buffer actions (Buf, MaxT)
-    all_rew: chex.Array,        # Full buffer rewards (Buf, MaxT)
-    all_pol: chex.Array,        # Full buffer policies (Buf, MaxT, A)
-    all_val: chex.Array,        # Full buffer root values (Buf, MaxT)
+    all_act: chex.Array,        # Full buffer actions (Buf, MaxT) - a_i stored at index i
+    all_rew: chex.Array,        # Full buffer rewards (Buf, MaxT) - r_i stored at index i
+    all_pol: chex.Array,        # Full buffer policies (Buf, MaxT, A) - pi_i stored at index i
+    all_val: chex.Array,        # Full buffer root values (Buf, MaxT) - v_i stored at index i
     K: int,                     # Unroll steps
     N: int,                     # N-step return steps
     discount: float             # Discount factor gamma
@@ -239,31 +239,48 @@ def _gather_single_trajectory(
 
     max_game_len = all_obs.shape[1] # Max length stored in buffer
 
-    # --- Calculate Indices for Gathering ---
-    obs_indices = start_time + jnp.arange(K + 1)        # Indices for s_t, ..., s_{t+K}
-    act_indices = start_time + jnp.arange(1, K + 1)     # Indices for a_{t+1}, ..., a_{t+K}
-    policy_val_indices = start_time + jnp.arange(K)     # Indices for pi_t, v_t, ..., pi_{t+K-1}, v_{t+K-1}
-    reward_indices = act_indices                        # Indices for r_{t+1}, ..., r_{t+K}
+    # --- Calculate Indices Relative to Game Start ---
+    # Indices for states s_t, s_{t+1}, ..., s_{t+K}
+    obs_indices_k = start_time + jnp.arange(K + 1)
+    # Indices for states s_t, s_{t+1}, ..., s_{t+K-1} (used for actions, policies, values, rewards)
+    state_indices_k = start_time + jnp.arange(K)
+    # Indices for actions a_{t+1}, ..., a_{t+K}
+    act_indices_k_plus_1 = start_time + jnp.arange(1, K + 1)
+    # Indices for rewards r_{t+1}, ..., r_{t+K}
+    rew_indices_k_plus_1 = act_indices_k_plus_1
+    # Indices for policies pi_t, ..., pi_{t+K-1}
+    pol_indices_k = state_indices_k
+    # Indices for stored values v_t, ..., v_{t+K-1} (used only inside N-step calc)
+    # val_indices_k = state_indices # Not explicitly needed here
 
     # --- Determine Validity Masks ---
-    # Observation s_k is valid if k < L and k < MaxT
-    obs_valid = (obs_indices < game_length) & (obs_indices < max_game_len)
-    # State s_k (indices t to t+K-1) is valid if k < L and k < MaxT
-    state_valid_for_targets = (policy_val_indices < game_length) & (policy_val_indices < max_game_len)
+    # Mask for states s_t, ..., s_{t+K-1}: True if k < L and k < MaxT
+    state_valid = (state_indices_k < game_length) & (state_indices_k < max_game_len)
+    # Mask for observations s_t, ..., s_{t+K}: True if k < L and k < MaxT
+    obs_valid = (obs_indices_k < game_length) & (obs_indices_k < max_game_len)
+    # Mask for action/reward indices a_i / r_i (indices t+1..t+K): True if i <= L and i < MaxT
+    # (Action a_i exists if state s_{i-1} existed; Reward r_i is received entering state s_i)
+    act_rew_indices_valid = (act_indices_k_plus_1 <= game_length) & (act_indices_k_plus_1 < max_game_len)
+
+    # Combined mask for actions/rewards: Must come from a valid state AND have a valid index itself
+    action_reward_mask = state_valid & act_rew_indices_valid
 
     # --- Gather Trajectory Data ---
-    obs_traj = jnp.take(all_obs[game_idx], obs_indices, axis=0, mode='clip')
+    # Observations s_t .. s_{t+K}
+    obs_traj = jnp.take(all_obs[game_idx], obs_indices_k, axis=0, mode='clip')
     obs_traj = jnp.where(obs_valid[:, None], obs_traj, 0.0) # Mask invalid observations
 
-    act_traj = jnp.take(all_act[game_idx], act_indices, axis=0, mode='clip')
-    act_traj = jnp.where(state_valid_for_targets, act_traj, UNVISITED) # Mask invalid actions
+    # Actions a_{t+1} .. a_{t+K}
+    act_traj = jnp.take(all_act[game_idx], act_indices_k_plus_1, axis=0, mode='clip')
+    act_traj = jnp.where(action_reward_mask, act_traj, UNVISITED) # Mask invalid actions
 
-    pol_traj = jnp.take(all_pol[game_idx], policy_val_indices, axis=0, mode='clip')
-    pol_traj = jnp.where(state_valid_for_targets[:, None], pol_traj, 0.0) # Mask invalid policies
+    # Policies pi_t .. pi_{t+K-1}
+    pol_traj = jnp.take(all_pol[game_idx], pol_indices_k, axis=0, mode='clip')
+    pol_traj = jnp.where(state_valid[:, None], pol_traj, 0.0) # Mask invalid policies
 
-    # Gather immediate rewards (r_{t+1}..r_{t+K}) needed for dynamics loss & N-step calc
-    rew_traj = jnp.take(all_rew[game_idx], reward_indices, axis=0, mode='clip')
-    rew_traj = jnp.where(state_valid_for_targets, rew_traj, 0.0) # Mask invalid rewards
+    # Rewards r_{t+1} .. r_{t+K} (used for N-step target AND dynamics loss)
+    rew_traj = jnp.take(all_rew[game_idx], rew_indices_k_plus_1, axis=0, mode='clip')
+    rew_traj = jnp.where(action_reward_mask, rew_traj, 0.0) # Mask invalid rewards
 
     # --- Compute N-step Value Targets (z_t to z_{t+K-1}) ---
     def compute_target_scan_body(carry_unused, k):
@@ -272,7 +289,7 @@ def _gather_single_trajectory(
 
         # Calculate sum of discounted rewards r_{t+1} to r_{t+N}
         n_reward_indices = current_time_base + jnp.arange(1, N + 1)
-        # Reward r_i is valid if state s_{i-1} was valid (i.e., i <= L) and index is within buffer bounds
+        # Reward r_i is valid if index i <= L and i < MaxT
         n_reward_valid = (n_reward_indices <= game_length) & (n_reward_indices < max_game_len)
         n_rewards = jnp.take(all_rew[game_idx], n_reward_indices, axis=0, mode='clip')
         n_rewards = jnp.where(n_reward_valid, n_rewards, 0.0) # Zero out invalid rewards
@@ -281,7 +298,7 @@ def _gather_single_trajectory(
 
         # Get bootstrap value v_{t+N}
         bootstrap_idx = current_time_base + N
-        # Value v_i is valid if state s_i was valid (i.e., i < L) and index is within buffer bounds
+        # Value v_i is valid if state s_i existed (i.e., i < L) and index is within buffer bounds
         bootstrap_valid = (bootstrap_idx < game_length) & (bootstrap_idx < max_game_len)
         raw_bootstrap_val = jnp.take(all_val[game_idx], bootstrap_idx, axis=0, mode='clip')
         raw_bootstrap_val = jnp.where(bootstrap_valid, raw_bootstrap_val, 0.0) # Zero out invalid value
@@ -297,11 +314,12 @@ def _gather_single_trajectory(
     # Use lax.scan to compute targets z_t to z_{t+K-1}
     _, target_values_scan = lax.scan(compute_target_scan_body, 0.0, jnp.arange(K)) # Shape (K,)
 
-    # Mask the computed targets based on state validity
-    target_values_traj = jnp.where(state_valid_for_targets, target_values_scan, 0.0)
+    # Mask the computed targets based on state validity s_t .. s_{t+K-1}
+    target_values_traj = jnp.where(state_valid, target_values_scan, 0.0)
 
+    # --- Final Output Mask ---
     # The final validity mask corresponds to states s_t to s_{t+K-1}
-    output_valid_mask = state_valid_for_targets.astype(jnp.bool_)
+    output_valid_mask = state_valid.astype(jnp.bool_)
 
     return (
         obs_traj,           # (K+1, O)  - s_t to s_{t+K}
@@ -310,5 +328,85 @@ def _gather_single_trajectory(
         pol_traj,           # (K, A)    - pi_t to pi_{t+K-1}
         target_values_traj, # (K,)      - z_t to z_{t+K-1}
         output_valid_mask   # (K,)      - Mask for steps t to t+K-1
+    )'''
+
+
+# --- START OF FILE ReplayBuffer.py ---
+# ... (imports, dataclasses, create_replay_buffer, add_game, sample remain the same) ...
+
+# --- Trajectory Gathering and Target Computation (FINAL ATTEMPT) ---
+def _gather_single_trajectory(
+    game_idx: IDT,
+    start_time: IDT,            # t
+    game_length: IDT,           # L
+    all_obs: chex.Array,
+    all_act: chex.Array,        # all_act[k] stores action a_{k+1}
+    all_rew: chex.Array,        # all_rew[k] stores reward r_k
+    all_pol: chex.Array,        # all_pol[k] stores policy pi_k
+    all_val: chex.Array,        # all_val[k] stores value v_k
+    K: int,                     # Unroll steps
+    N: int,                     # N-step (only needed if using N-step targets)
+    discount: float             # Discount (only needed if using N-step targets)
+) -> Tuple[chex.Array, chex.Array, chex.Array, chex.Array, chex.Array, chex.Array]:
+    """
+    Gathers data for one trajectory segment. FINAL VERSION.
+    Ensures correct alignment between states, actions, rewards, and targets.
+    Value target is the stored MCTS root value v_k.
+    Reward target is the immediate reward r_{k+1}.
+    """
+    max_game_len = all_obs.shape[1]
+
+    # --- Indices ---
+    # Indices for states s_t, ..., s_{t+K}
+    obs_indices = start_time + jnp.arange(K + 1)
+    # Indices for states s_t, ..., s_{t+K-1} (used for policy, value targets, and action/reward validity)
+    state_indices = start_time + jnp.arange(K)
+    # Indices to fetch actions a_{t+1}, ..., a_{t+K} (stored at buffer indices t, ..., t+K-1)
+    action_fetch_indices = start_time + jnp.arange(K)
+    # Indices to fetch rewards r_{t+1}, ..., r_{t+K} (stored at buffer indices t+1, ..., t+K)
+    reward_fetch_indices = start_time + jnp.arange(1, K + 1)
+
+    # --- Validity Masks ---
+    # Mask for states s_t .. s_{t+K-1}: True if index < L
+    state_mask = (state_indices < game_length) & (state_indices < max_game_len)
+    # Mask for observations s_t .. s_{t+K}: True if index < L
+    obs_mask = (obs_indices < game_length) & (obs_indices < max_game_len)
+    # Mask for reward indices r_{t+1}..r_{t+K}: True if index <= L
+    reward_indices_mask = (reward_fetch_indices <= game_length) & (reward_fetch_indices < max_game_len)
+
+    # --- Gather Data ---
+    # Observations s_t .. s_{t+K}
+    obs_traj = jnp.take(all_obs[game_idx], obs_indices, axis=0, mode='clip')
+    obs_traj = jnp.where(obs_mask[:, None], obs_traj, 0.0)
+
+    # Actions a_{t+1} .. a_{t+K} (fetch from indices t..t+K-1)
+    act_traj = jnp.take(all_act[game_idx], action_fetch_indices, axis=0, mode='clip')
+    # Action a_{k+1} (at index k in act_traj) is valid if state s_k was valid
+    act_traj = jnp.where(state_mask, act_traj, UNVISITED)
+
+    # Rewards r_{t+1} .. r_{t+K} (fetch from indices t+1..t+K)
+    rew_traj = jnp.take(all_rew[game_idx], reward_fetch_indices, axis=0, mode='clip')
+    # Reward r_{k+1} (at index k in rew_traj) is valid if state s_k was valid AND reward index is valid
+    rew_traj = jnp.where(state_mask & reward_indices_mask, rew_traj, 0.0)
+
+    # Policies pi_t .. pi_{t+K-1} (fetch from indices t..t+K-1)
+    pol_traj = jnp.take(all_pol[game_idx], state_indices, axis=0, mode='clip')
+    pol_traj = jnp.where(state_mask[:, None], pol_traj, 0.0)
+
+    # Target Values v_t .. v_{t+K-1} (MCTS targets, fetch from indices t..t+K-1)
+    target_values_traj = jnp.take(all_val[game_idx], state_indices, axis=0, mode='clip')
+    target_values_traj = jnp.where(state_mask, target_values_traj, 0.0)
+
+    # --- Final Output Mask ---
+    # The mask corresponds to the validity of states s_t .. s_{t+K-1}
+    output_valid_mask = state_mask.astype(jnp.bool_)
+
+    return (
+        obs_traj,           # (K+1, O)  s_t .. s_{t+K}
+        act_traj,           # (K,)      a_{t+1} .. a_{t+K}
+        rew_traj,           # (K,)      r_{t+1} .. r_{t+K}  (TARGET FOR REWARD LOSS)
+        pol_traj,           # (K, A)    pi_t .. pi_{t+K-1} (TARGET FOR POLICY LOSS)
+        target_values_traj, # (K,)      v_t .. v_{t+K-1}  (TARGET FOR VALUE LOSS)
+        output_valid_mask   # (K,)      Mask for steps t..t+K-1
     )
-# --- END OF FILE ReplayBuffer.py ---
+# --- END OF REVISED _gather_single_trajectory ---

@@ -1,266 +1,206 @@
+# --- START OF FILE training.py ---
+
 import jax
 import jax.numpy as jnp
+import optax
 import chex
-import optax # Needed later for train_step, good to import here
 from functools import partial
+from typing import Tuple, Dict
 
 # Import necessary components from other files
-from config import FDT, IDT
-from nn_handler import MuZeroNetwork, NetworkOutputInitial, NetworkOutputRecurrent
-from ReplayBuffer import TrainingBatch # We need the batch structure
+from config import *
+from ReplayBuffer import TrainingBatch # Dataclass for the sampled batch
+from nn_handler import MuZeroNetwork   # The network class
 
-# --- Loss Functions ---
+# --- Loss Calculation ---
 
-@partial(jax.jit, static_argnames=("network",)) # JIT the loss computation, static network
-def compute_loss(
+@chex.dataclass(frozen=True)
+class LossInfo:
+    total_loss: FDT
+    policy_loss: FDT
+    value_loss: FDT
+    reward_loss: FDT
+
+      
+@partial(jax.vmap, in_axes=(None, None, 0, 0, 0, 0, 0, 0, 0)) # Vmap over the batch dimension
+def calculate_single_loss(
     params: chex.ArrayTree,
-    # Add variables_non_params if network uses batch stats etc.
-    # variables_non_params: chex.ArrayTree,
-    batch: TrainingBatch,
-    network: MuZeroNetwork,
-    key: chex.PRNGKey # May be needed if loss involves sampling/dropout
-) -> tuple[chex.Scalar, dict]: # Return total loss and a dict of individual losses
-    """
-    Computes the MuZero loss for a batch of trajectory segments.
+    network: MuZeroNetwork, # Static network instance
+    key: chex.PRNGKey,      # Per-example key
+    # --- Batch elements (single trajectory segment) ---
+    observations_traj: chex.Array, # (K+1, O) s_t .. s_{t+K}
+    actions_traj: chex.Array,      # (K,)     a_{t+1} .. a_{t+K}
+    target_policies_traj: chex.Array, # (K, A)   pi_t .. pi_{t+K-1}
+    target_rewards_traj: chex.Array,  # (K,)     r_{t+1} .. r_{t+K}
+    target_values_traj: chex.Array,   # (K,)     v_t .. v_{t+K-1}
+    valid_mask: chex.Array        # (K,)     Mask for steps t..t+K-1
+) -> LossInfo:
+    """Calculates the MuZero loss for a single unrolled trajectory segment."""
+    K = actions_traj.shape[0] # Number of unroll steps
+    key, init_key, unroll_key = jax.random.split(key, 3)
 
-    Args:
-        params: The network parameters ('params' collection).
-        batch: A TrainingBatch containing observations, actions, and targets.
-        network: The MuZeroNetwork instance.
-        key: PRNG key for potential stochastic operations within the loss.
-
-    Returns:
-        A tuple containing:
-            - total_loss: The scalar combined loss.
-            - loss_info: A dictionary containing individual loss components
-                         (e.g., 'policy_loss', 'value_loss', 'reward_loss').
-    """
-    batch_size, K_plus_1, obs_dim = batch.observations_traj.shape
-    K = batch.actions_traj.shape[1] # Unroll steps
-    num_actions = batch.target_policies_traj.shape[-1]
-
-    # Combine params with non-params if needed for network.apply
-    # Example: variables = {'params': params, 'batch_stats': variables_non_params}
-    variables = {'params': params} # Assuming only params for now
-
-    # --- 1. Initial Inference ---
-    # Get s0 from the batch
-    initial_obs = batch.observations_traj[:, 0] # Shape: (batch_size, obs_dim)
-
-    # Prepare RNGs if network uses dropout etc. during inference
-    # key, init_inference_key = jax.random.split(key)
-    # rngs_dict = {'dropout': init_inference_key} # Example
-    rngs_dict = None # Assuming no RNGs needed for inference in this simple case
-
-    # Apply initial inference
-    # Note: network_apply_initial_fn returns (output, updated_variables)
-    # We assume variables don't change during inference here for simplicity
+    # --- 1. Initial Inference (State s_0) ---
+    # Use observation s_t (index 0)
+    initial_obs = observations_traj[0]
+    rngs_init_dict = {'dropout': init_key} # Add other RNGs if needed
+    # Note: network.apply needs 'params' wrapped in a dict if variables contained more than just 'params'
     network_output_init = network.apply(
-        variables,
+        {'params': params}, # Pass params correctly
         initial_obs,
         method=network.initial_inference,
-        rngs=rngs_dict
-        # Mutable=False # No mutable state needed for inference
+        rngs=rngs_init_dict
     )
-    # network_output_init contains: hidden_state (s0), policy_logits (p0), value (v0)
+    hidden_state_0 = network_output_init.hidden_state # s_0
+    policy_logits_0 = network_output_init.policy_logits # p_0
+    value_0 = network_output_init.value             # v_0
 
-    # --- 2. Recurrent Inference Unroll ---
-    # We need to collect hidden states [s0, s1, ..., sK]
-    # and predictions [ (p0, v0), (r1, p1, v1), ..., (rK, pK, vK) ]
+    # --- 2. Recurrent Unrolling (Steps k=1 to K) ---
+    def unroll_step(carry_state, step_input):
+        """Body function for lax.scan."""
+        prev_hidden_state = carry_state
+        action_k_plus_1, step_rng = step_input # Action a_{k+1}, key for this step
 
-    # Initialize storage for predictions over the unroll steps
-    # We need K+1 values (v_0 to v_K) and policy logits (p_0 to p_K)
-    # We need K rewards (r_1 to r_K)
-    predicted_values = jnp.zeros((batch_size, K + 1), dtype=FDT)
-    predicted_policies = jnp.zeros((batch_size, K + 1, num_actions), dtype=FDT)
-    predicted_rewards = jnp.zeros((batch_size, K), dtype=FDT) # Only K rewards predicted
-
-    # Store initial predictions (v0, p0)
-    predicted_values = predicted_values.at[:, 0].set(network_output_init.value)
-    predicted_policies = predicted_policies.at[:, 0, :].set(network_output_init.policy_logits)
-
-    # Define the scan function body
-    def unroll_step(prev_hidden_state, step_input):
-        """
-        Performs one step of recurrent inference.
-        Args:
-            prev_hidden_state: Hidden state from the previous step (s_k).
-            step_input: Tuple containing (action_k+1, key_k). action is from batch.
-        Returns:
-            carry: The next hidden state (s_k+1).
-            outputs: A tuple containing (predicted_reward_k+1, predicted_policy_k+1, predicted_value_k+1).
-        """
-        action, = step_input # Action a_{k+1}
-        # rngs_dict_k = {'dropout': key_k} # If using dropout per step
-        rngs_dict_k = None
-
-        # Apply recurrent inference g(s_k, a_{k+1}) -> r_{k+1}, s_{k+1}; f(s_{k+1}) -> p_{k+1}, v_{k+1}
+        rngs_rec_dict = {'dropout': step_rng} # Add other RNGs if needed
         network_output_rec = network.apply(
-            variables,
+            {'params': params}, # Pass params correctly
             prev_hidden_state,
-            action,
+            action_k_plus_1,
             method=network.recurrent_inference,
-            rngs=rngs_dict_k
-            # mutable=False
+            rngs=rngs_rec_dict
         )
-        # network_output_rec contains: hidden_state (s_{k+1}), reward (r_{k+1}),
-        #                              policy_logits (p_{k+1}), value (v_{k+1})
+        next_hidden_state = network_output_rec.hidden_state # s_{k+1}
+        reward_pred = network_output_rec.reward             # r_pred_{k+1}
+        policy_logits_pred = network_output_rec.policy_logits # p_pred_{k+1}
+        value_pred = network_output_rec.value             # v_pred_{k+1}
 
-        next_hidden_state = network_output_rec.hidden_state
-        pred_reward = network_output_rec.reward
-        pred_policy_logits = network_output_rec.policy_logits
-        pred_value = network_output_rec.value
+        # Return next state as carry, predictions as output
+        return next_hidden_state, (reward_pred, policy_logits_pred, value_pred)
 
-        outputs = (pred_reward, pred_policy_logits, pred_value)
-        return next_hidden_state, outputs
-
-    # Prepare inputs for the scan loop
-    # Actions a_1 to a_K from the batch
-    actions_K = batch.actions_traj # Shape: (batch_size, K)
-    # Generate keys if needed for each step
-    # scan_keys = jax.random.split(key, K)
-    scan_inputs = (actions_K.transpose((1, 0)),) # Scan expects time dim first: (K, batch_size)
-                                                 # Add keys here if needed: (actions_K.T, scan_keys)
+    # Prepare inputs for scan: actions a_1..a_K and keys for each step
+    unroll_keys = jax.random.split(unroll_key, K)
+    scan_inputs = (actions_traj, unroll_keys) # Shape (K, A), (K, ...)
 
     # Run the scan
-    # Initial carry is the hidden state from initial inference (s0)
-    initial_carry = network_output_init.hidden_state
-    final_hidden_state, scan_outputs = jax.lax.scan(
-        unroll_step, initial_carry, scan_inputs
+    final_state, (rewards_pred_traj, policy_logits_pred_traj, values_pred_traj) = jax.lax.scan(
+        unroll_step, hidden_state_0, scan_inputs, length=K
+    )
+    # Output shapes: (K,), (K, A), (K,)
+    # These are r_pred_1..K, p_pred_1..K, v_pred_1..K corresponding to states s_1..s_K
+
+    # --- 3. Loss Calculation ---
+
+    # Combine initial predictions (k=0) with recurrent predictions (k=1..K-1)
+    # Policy: p_0, p_pred_1, ..., p_pred_{K-1}
+    all_policy_logits_pred = jnp.concatenate(
+        [jnp.expand_dims(policy_logits_0, 0), policy_logits_pred_traj[:-1]], axis=0
+    )
+    # Value: v_0, v_pred_1, ..., v_pred_{K-1}
+    all_values_pred = jnp.concatenate(
+        [jnp.expand_dims(value_0, 0), values_pred_traj[:-1]], axis=0
+    )
+    # Reward: r_pred_1, ..., r_pred_K (already have this shape)
+    all_rewards_pred = rewards_pred_traj
+
+    # --- Policy Loss (k=0 to K-1) ---
+    # Compare predicted logits p_k with target policy pi_k
+    # Target policies pi_t..pi_{t+K-1} are at target_policies_traj[0..K-1]
+    policy_loss_per_step = optax.softmax_cross_entropy(
+        logits=all_policy_logits_pred, # Shape (K, A)
+        labels=target_policies_traj   # Shape (K, A)
+    )
+    # Mask and average over valid steps
+    masked_policy_loss = jnp.where(valid_mask, policy_loss_per_step, 0.0)
+    policy_loss = jnp.sum(masked_policy_loss) / jnp.maximum(jnp.sum(valid_mask), 1.0)
+
+    # --- Value Loss (k=0 to K-1) ---
+    # Compare predicted value v_k with target value v_k (from MCTS)
+    # Target values v_t..v_{t+K-1} are at target_values_traj[0..K-1]
+    value_loss_per_step = optax.l2_loss(
+        predictions=all_values_pred,   # Shape (K,)
+        targets=target_values_traj     # Shape (K,)
+    ) # optax.l2_loss is 0.5 * (pred - target)^2
+    masked_value_loss = jnp.where(valid_mask, value_loss_per_step, 0.0)
+    value_loss = jnp.sum(masked_value_loss) / jnp.maximum(jnp.sum(valid_mask), 1.0)
+
+    # --- Reward Loss (k=1 to K) ---
+    # Compare predicted reward r_pred_k with target reward r_k
+    # Target rewards r_{t+1}..r_{t+K} are at target_rewards_traj[0..K-1]
+    reward_loss_per_step = optax.l2_loss(
+        predictions=all_rewards_pred,     # Shape (K,) - r_pred_1..K
+        targets=target_rewards_traj       # Shape (K,) - r_1..K
+    )
+    # Masking uses the same valid_mask[0..K-1], as reward r_k is valid if state s_{k-1} was valid
+    masked_reward_loss = jnp.where(valid_mask, reward_loss_per_step, 0.0)
+    reward_loss = jnp.sum(masked_reward_loss) / jnp.maximum(jnp.sum(valid_mask), 1.0)
+
+    # --- Total Loss ---
+    # Simple summation (can add weights later if needed)
+    total_loss = policy_loss + value_loss + reward_loss
+
+    return LossInfo(
+        total_loss=total_loss,
+        policy_loss=policy_loss,
+        value_loss=value_loss,
+        reward_loss=reward_loss
     )
 
-    # Unpack scan outputs (transpose back to batch-first)
-    # scan_outputs = (rewards, policies, values) each shape (K, batch_size, ...)
-    rewards_scan = scan_outputs[0].transpose((1, 0)) # Shape: (batch_size, K)
-    policies_scan = scan_outputs[1].transpose((1, 0, 2)) # Shape: (batch_size, K, num_actions)
-    values_scan = scan_outputs[2].transpose((1, 0)) # Shape: (batch_size, K)
 
-    # Store results in the prediction arrays
-    predicted_rewards = predicted_rewards.at[:, :].set(rewards_scan) # r_1 to r_K
-    predicted_policies = predicted_policies.at[:, 1:, :].set(policies_scan) # p_1 to p_K
-    predicted_values = predicted_values.at[:, 1:].set(values_scan) # v_1 to v_K
+def calculate_batch_loss(
+    params: chex.ArrayTree,
+    network: MuZeroNetwork, # Static network instance
+    key: chex.PRNGKey,      # Single key for the batch
+    batch: TrainingBatch
+) -> Tuple[FDT, LossInfo]:
+    """Calculates the average loss over the entire batch."""
 
-    # Now we have:
-    # predicted_policies: p0, p1, ..., pK
-    # predicted_values:   v0, v1, ..., vK
-    # predicted_rewards:  r1, r2, ..., rK
+    batch_size = batch.observations_traj.shape[0]
+    keys = jax.random.split(key, batch_size)
 
-    # --- 3. Calculate Loss Components ---
+    # Use the vmapped function
+    batch_loss_info: LossInfo = calculate_single_loss(
+        params,
+        network,
+        keys,
+        batch.observations_traj,
+        batch.actions_traj,
+        batch.target_policies_traj,
+        batch.target_rewards_traj,
+        batch.target_values_traj,
+        batch.valid_mask
+    )
 
-    # Get targets from batch
-    target_policies = batch.target_policies_traj # pi_0 to pi_{K-1} (Shape: B, K, A)
-    target_values = batch.target_values_traj     # z_0 to z_{K-1} (Shape: B, K)
-    target_rewards = batch.target_rewards_traj   # r_1 to r_K (Shape: B, K) - Immediate rewards
+    # Average the losses over the batch dimension
+    avg_loss_info = jax.tree_map(lambda x: jnp.mean(x, axis=0), batch_loss_info)
 
-    # jax.debug.print('t_r {tr}', tr=target_rewards)
+    return avg_loss_info.total_loss, avg_loss_info
 
-    valid_mask = batch.valid_mask                # Mask for steps 0 to K-1 (Shape: B, K)
-
-    chex.assert_equal_shape([target_policies[:, :, 0], target_values, valid_mask])
-    chex.assert_equal_shape([target_rewards, valid_mask])
-
-    # --- Value Loss (v_k vs z_k for k = 0 to K-1) ---
-    # Predictions v0 to v(K-1) needed
-    value_preds_for_loss = predicted_values[:, :K]
-    # MSE Loss: 0.5 * (z_k - v_k)^2
-    value_loss_unmasked = 0.5 * jnp.square(target_values - value_preds_for_loss)
-    # Apply mask (only consider valid steps)
-    value_loss_masked = value_loss_unmasked * valid_mask
-    # Average over valid steps and batch dimension
-    total_valid_steps_value = jnp.sum(valid_mask)
-    value_loss = jnp.sum(value_loss_masked) / jnp.maximum(total_valid_steps_value, 1.0)
-
-    # --- Policy Loss (p_k vs pi_k for k = 0 to K-1) ---
-    # Predictions p0 to p(K-1) needed
-    policy_preds_for_loss = predicted_policies[:, :K, :]
-    # Cross-Entropy Loss: -sum(pi_k * log_softmax(p_k))
-    # Use optax's softmax_cross_entropy which expects logits
-    policy_loss_unmasked = optax.softmax_cross_entropy(
-        logits=policy_preds_for_loss, # Predicted logits (B, K, A)
-        labels=target_policies        # Target probabilities (B, K, A)
-    ) # Output shape: (B, K)
-    # Apply mask
-    policy_loss_masked = policy_loss_unmasked * valid_mask
-    # Average over valid steps and batch dimension
-    policy_loss = jnp.sum(policy_loss_masked) / jnp.maximum(total_valid_steps_value, 1.0)
-
-    # --- Reward Loss (r_k vs target_r_k for k = 1 to K) ---
-    # Predictions r1 to rK needed (already have this in predicted_rewards)
-    reward_preds_for_loss = predicted_rewards # Shape: (B, K)
-    # MSE Loss: 0.5 * (target_r_k - r_k)^2
-    # Note: The mask 'valid_mask' corresponds to steps 0 to K-1.
-    # The rewards r_k correspond to transitions ending at steps 1 to K.
-    # So, reward r_k is valid if step k-1 was valid.
-    reward_mask = valid_mask # Use the same mask, assuming r_k is relevant only if s_{k-1} was valid.
-    reward_loss_unmasked = 0.5 * jnp.square(target_rewards - reward_preds_for_loss)
-    # Apply mask
-    reward_loss_masked = reward_loss_unmasked * reward_mask # Mask shape: (B, K)
-    # Average over valid steps and batch dimension
-    total_valid_steps_reward = jnp.sum(reward_mask)
-    reward_loss = jnp.sum(reward_loss_masked) / jnp.maximum(total_valid_steps_reward, 1.0)
-
-
-    # --- 4. Combine Losses (Add Weight Regularization if desired later) ---
-    # Simple sum for now, can add weights (e.g., value_loss_weight)
-    policy_loss_weight = 1.0
-    value_loss_weight = 1.0 # <<< Start with a lower weight
-    reward_loss_weight = 1.0 # <<< Start with a lower weight (maybe even lower/zero for TTT)
-
-    total_loss = policy_loss_weight * policy_loss + value_loss_weight * value_loss + reward_loss_weight * reward_loss
-
-    loss_info = {
-        'total_loss': total_loss,
-        'policy_loss': policy_loss, # Log unweighted component
-        'value_loss': value_loss,   # Log unweighted component
-        'reward_loss': reward_loss # Log unweighted component
-        # Optionally log weighted versions too
-        #'policy_loss_weighted': policy_loss_weight * policy_loss,
-        #'value_loss_weighted': value_loss_weight * value_loss,
-        #'reward_loss_weighted': reward_loss_weight * reward_loss,
-    }
-
-    # Add regularization loss if applicable
-    # e.g., l2_loss = 0.5 * sum(jnp.sum(jnp.square(p)) for p in jax.tree_leaves(params))
-    # weight_decay = 1e-4
-    # total_loss += weight_decay * l2_loss
-    # loss_info['l2_loss'] = l2_loss
-
-    return total_loss, loss_info
 
 # --- Training Step ---
 
-# Define train_step function signature (implementation later)
 @partial(jax.jit, static_argnames=("network", "optimizer"))
 def train_step(
-    params: chex.ArrayTree,
-    opt_state: optax.OptState,
-    # variables_non_params: chex.ArrayTree, # Add if network uses batch stats etc.
-    batch: TrainingBatch,
-    network: MuZeroNetwork,
-    key: chex.PRNGKey,
-    optimizer: optax.GradientTransformation
-) -> tuple[chex.ArrayTree, optax.OptState, chex.Scalar, dict, chex.PRNGKey]:
-    """Performs a single training step."""
+    params: chex.ArrayTree,        # Current network parameters ('params' part of variables)
+    opt_state: optax.OptState,     # Current optimizer state
+    batch: TrainingBatch,          # Sampled batch of data
+    network: MuZeroNetwork,        # Static network instance
+    key: chex.PRNGKey,             # PRNG Key for this step
+    optimizer: optax.GradientTransformation # Static optimizer instance
+) -> Tuple[chex.ArrayTree, optax.OptState, FDT, LossInfo, chex.PRNGKey]:
+    """Performs a single training step (compute loss, grads, update params)."""
+    step_key, next_key = jax.random.split(key)
 
-    # Generate a subkey for the loss computation if needed
-    key, loss_key = jax.random.split(key)
+    # Define the loss function to be differentiated
+    loss_fn = partial(calculate_batch_loss, network=network, key=step_key, batch=batch)
 
-    # Define a function that computes loss given params and batch
-    def loss_fn_for_grad(p):
-        # Pass non-params if needed: compute_loss(p, variables_non_params, ...)
-        loss_val, loss_info_dict = compute_loss(p, batch, network, loss_key)
-        return loss_val, loss_info_dict # Return both loss and info dict
+    # Compute loss and gradients
+    (loss_value, loss_info), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)
 
-    # Calculate gradients and get loss/info simultaneously
-    (loss_value, loss_info), grads = jax.value_and_grad(loss_fn_for_grad, has_aux=True)(params)
-
-    # Apply optimizer updates
+    # Compute updates based on gradients and optimizer state
     updates, new_opt_state = optimizer.update(grads, opt_state, params)
+
+    # Apply updates to parameters
     new_params = optax.apply_updates(params, updates)
 
-    # Handle non-param updates if needed (e.g., update batch stats)
-    # new_variables_non_params = ...
+    return new_params, new_opt_state, loss_value, loss_info, next_key
 
-    # Return updated state and metrics
-    # Add new_variables_non_params if needed
-    return new_params, new_opt_state, loss_value, loss_info, key
+# --- END OF FILE training.py ---
