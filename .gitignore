@@ -1,2 +1,6 @@
-__pycache__/
+.venv/
 jaxenv/
+__pycache__/
+*.pyc
+checkpoints/
+.pytest_cache/
