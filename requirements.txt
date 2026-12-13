@@ -1,5 +1,8 @@
-jax>=0.4.30
-flax>=0.8
-optax>=0.2
+jax
+flax
+optax
 numpy
+
+# dev / plots
 pytest
+matplotlib

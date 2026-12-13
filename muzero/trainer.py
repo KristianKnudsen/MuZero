@@ -106,6 +106,13 @@ def save_checkpoint(path, params, cfg: MuZeroConfig):
         f.write(flax.serialization.msgpack_serialize(data))
 
 
+def default_checkpoint(name="tictactoe"):
+    """Your own trained model if it exists, else the one shipped in pretrained/."""
+    import os
+    own = os.path.join("checkpoints", f"{name}.msgpack")
+    return own if os.path.exists(own) else os.path.join("pretrained", f"{name}.msgpack")
+
+
 def load_checkpoint(path):
     with open(path, "rb") as f:
         data = flax.serialization.msgpack_restore(f.read())

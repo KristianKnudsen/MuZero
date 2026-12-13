@@ -1,0 +1,13 @@
+[project]
+name = "muzero"
+version = "0.1.0"
+description = "A small, game-agnostic MuZero in JAX/Flax that learns perfect Tic-Tac-Toe from self-play"
+requires-python = ">=3.10"
+dependencies = ["jax", "flax", "optax", "numpy"]
+
+[project.optional-dependencies]
+dev = ["pytest", "matplotlib"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

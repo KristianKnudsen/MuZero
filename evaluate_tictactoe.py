@@ -1,6 +1,6 @@
 """Prove a trained checkpoint plays perfect Tic-Tac-Toe.
 
-    python evaluate_tictactoe.py [checkpoints/tictactoe.msgpack] [--sims N]
+    python evaluate_tictactoe.py [checkpoint] [--sims N]
 
 Checks, for the greedy MCTS agent (and the raw policy network for comparison):
   * exhaustive: agent as X and as O against EVERY possible opponent move sequence
@@ -14,7 +14,7 @@ from dataclasses import replace
 from games.tictactoe import TicTacToe
 from games.tictactoe_solver import all_positions, evaluate_policy, is_perfect, policy_table
 from muzero.network import make_network
-from muzero.trainer import load_checkpoint, make_agent
+from muzero.trainer import default_checkpoint, load_checkpoint, make_agent
 
 
 def report(name, m):
@@ -33,7 +33,7 @@ def report(name, m):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("checkpoint", nargs="?", default="checkpoints/tictactoe.msgpack")
+    ap.add_argument("checkpoint", nargs="?", default=default_checkpoint())
     ap.add_argument("--sims", type=int, default=None, help="override number of MCTS simulations")
     args = ap.parse_args()
 

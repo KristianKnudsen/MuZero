@@ -1,6 +1,6 @@
 """Play against the trained agent in the terminal.
 
-    python play_tictactoe.py [checkpoints/tictactoe.msgpack] [--o]   (--o: you play O)
+    python play_tictactoe.py [checkpoint] [--o]   (--o: you play O)
 Cells are numbered 0-8:
     0 1 2
     3 4 5
@@ -12,12 +12,12 @@ import jax.numpy as jnp
 
 from games.tictactoe import TicTacToe, render
 from muzero.network import make_network
-from muzero.trainer import load_checkpoint, make_agent
+from muzero.trainer import default_checkpoint, load_checkpoint, make_agent
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("checkpoint", nargs="?", default="checkpoints/tictactoe.msgpack")
+    ap.add_argument("checkpoint", nargs="?", default=default_checkpoint())
     ap.add_argument("--o", action="store_true", help="play as O (agent starts)")
     args = ap.parse_args()
 
